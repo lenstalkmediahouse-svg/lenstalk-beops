@@ -841,3 +841,230 @@ exports.getSalesTeam = async (req, res) => {
     res.status(500).json({ message: 'Server error.' });
   }
 };
+
+// ── GET /api/sales/report — Daily / Monthly Sales Performance Report ──────────
+const istDateFmt = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' });
+function toISTDateStr(val) {
+  if (!val) return '';
+  const d = new Date(val);
+  if (isNaN(d.getTime())) return '';
+  return istDateFmt.format(d);
+}
+
+function getWonTimestamp(lead) {
+  const wonLog = [...(lead.activityLog || [])].reverse().find(a => a.stage === 'WON');
+  return wonLog?.at || lead.clientId?.createdAt || lead.updatedAt || lead.createdAt;
+}
+
+exports.getSalesReport = async (req, res) => {
+  try {
+    if (!checkAccess(req, res)) return;
+
+    const mode = req.query.mode === 'daily' ? 'daily' : 'monthly';
+    const todayStr = toISTDateStr(new Date());
+    const dateParam = /^\d{4}-\d{2}-\d{2}$/.test(req.query.date || '') ? req.query.date : todayStr;
+    const monthParam = /^\d{4}-\d{2}$/.test(req.query.month || '') ? req.query.month : todayStr.slice(0, 7);
+    const salespersonFilter = req.query.assignedToId || '';
+
+    const inPeriod = (dt) => {
+      const s = toISTDateStr(dt);
+      if (!s) return false;
+      return mode === 'daily' ? s === dateParam : s.startsWith(monthParam);
+    };
+
+    // Include WON and LOST leads even if archived so historical conversion/onboarding/revenue reports stay accurate.
+    const filter = {
+      $or: [
+        { isArchived: { $ne: true } },
+        { stage: { $in: ['WON', 'LOST'] } },
+      ],
+    };
+
+    if (!isAdminViewer(req)) {
+      filter.$and = [
+        { $or: [{ assignedToId: req.user._id }, { createdById: req.user._id }] },
+      ];
+    } else if (salespersonFilter && mongoose.Types.ObjectId.isValid(salespersonFilter)) {
+      filter.assignedToId = new mongoose.Types.ObjectId(salespersonFilter);
+    }
+
+    const leads = await Lead.find(filter)
+      .populate('assignedToId', 'name primaryRole')
+      .populate('createdById', 'name primaryRole')
+      .populate('categoryId', 'name color')
+      .populate('clientId', 'clientCode name status createdAt')
+      .sort({ createdAt: -1 })
+      .lean();
+
+    const periodCreatedLeads = leads.filter(l => inPeriod(l.createdAt));
+    const periodActivityLeads = leads.filter(l =>
+      inPeriod(l.createdAt) || (l.activityLog || []).some(a => inPeriod(a.at))
+    );
+    const periodOnboardedLeads = leads.filter(l =>
+      l.stage === 'WON' && inPeriod(getWonTimestamp(l))
+    );
+    const periodLostLeads = leads.filter(l =>
+      l.stage === 'LOST' && inPeriod(l.archivedAt || l.updatedAt)
+    );
+
+    const activeLeads = leads.filter(l => !l.isArchived && l.stage !== 'LOST');
+    const wonLeadsAll = leads.filter(l => l.stage === 'WON');
+
+    const num = (v) => Number(v) || 0;
+    const wonSalesValue = periodOnboardedLeads.reduce((s, l) => s + num(l.finalPrice || l.proposalAmount || l.expectedPrice), 0);
+    const expectedPipelineValue = periodActivityLeads.reduce((s, l) => s + num(l.expectedPrice), 0);
+    const proposalPipelineValue = periodActivityLeads.reduce((s, l) => s + num(l.proposalAmount), 0);
+    const totalActivePipelineValue = activeLeads.reduce((s, l) => s + num(l.finalPrice || l.proposalAmount || l.expectedPrice), 0);
+
+    const denominator = periodCreatedLeads.length || periodActivityLeads.length;
+    const conversionRate = denominator > 0
+      ? Math.round((periodOnboardedLeads.length / denominator) * 1000) / 10
+      : 0;
+
+    // Stage breakdown (active/all vs period activity)
+    const stageBreakdown = STAGES.map(stage => {
+      const allInStage = leads.filter(l => l.stage === stage);
+      const periodInStage = periodActivityLeads.filter(l => l.stage === stage);
+      return {
+        stage,
+        totalCount: allInStage.length,
+        periodCount: periodInStage.length,
+        expectedValue: allInStage.reduce((s, l) => s + num(l.expectedPrice), 0),
+        proposalValue: allInStage.reduce((s, l) => s + num(l.proposalAmount), 0),
+        finalValue: allInStage.reduce((s, l) => s + num(l.finalPrice), 0),
+      };
+    });
+
+    // Onboarding details
+    const onboarding = periodOnboardedLeads.map(l => ({
+      _id: l._id,
+      leadCode: l.leadCode,
+      companyName: l.companyName,
+      contactPerson: l.contactPerson || '—',
+      phone: l.phone || '—',
+      source: l.source || 'Manual',
+      category: l.categoryId?.name || 'Uncategorized',
+      salesperson: l.assignedToId?.name || l.createdById?.name || 'Unassigned',
+      clientCode: l.clientId?.clientCode || '—',
+      clientId: l.clientId?._id || null,
+      proposalAmount: num(l.proposalAmount),
+      finalPrice: num(l.finalPrice),
+      onboardedAt: getWonTimestamp(l),
+    }));
+
+    // Salesperson performance
+    const spMap = new Map();
+    const ensureSp = (userObj) => {
+      const id = userObj?._id ? String(userObj._id) : 'unassigned';
+      if (!spMap.has(id)) {
+        spMap.set(id, {
+          userId: id,
+          name: userObj?.name || 'Unassigned',
+          role: userObj?.primaryRole ? userObj.primaryRole.replace(/_/g, ' ') : '—',
+          totalLeads: 0,
+          periodLeads: 0,
+          meetingsFixed: 0,
+          proposalsSent: 0,
+          wonCount: 0,
+          periodWonCount: 0,
+          expectedValue: 0,
+          proposalValue: 0,
+          wonValue: 0,
+          periodWonValue: 0,
+        });
+      }
+      return spMap.get(id);
+    };
+
+    leads.forEach(l => {
+      const owner = l.assignedToId || l.createdById || null;
+      const sp = ensureSp(owner);
+      sp.totalLeads += 1;
+      if (inPeriod(l.createdAt)) sp.periodLeads += 1;
+      if (['MEETING_FIXED', 'FOUNDER_REVIEW', 'PROPOSAL_SENT', 'NEGOTIATION', 'WON'].includes(l.stage)) {
+        sp.meetingsFixed += 1;
+      }
+      if (['PROPOSAL_SENT', 'NEGOTIATION', 'WON'].includes(l.stage)) {
+        sp.proposalsSent += 1;
+      }
+      sp.expectedValue += num(l.expectedPrice);
+      sp.proposalValue += num(l.proposalAmount);
+      if (l.stage === 'WON') {
+        sp.wonCount += 1;
+        const deal = num(l.finalPrice || l.proposalAmount || l.expectedPrice);
+        sp.wonValue += deal;
+        if (inPeriod(getWonTimestamp(l))) {
+          sp.periodWonCount += 1;
+          sp.periodWonValue += deal;
+        }
+      }
+    });
+
+    const salespersonPerformance = Array.from(spMap.values())
+      .map(sp => ({
+        ...sp,
+        conversionRate: sp.totalLeads > 0 ? Math.round((sp.wonCount / sp.totalLeads) * 1000) / 10 : 0,
+      }))
+      .sort((a, b) => b.wonValue - a.wonValue || b.totalLeads - a.totalLeads);
+
+    // Daily trend (for monthly view)
+    const dailyMap = new Map();
+    if (mode === 'monthly') {
+      periodCreatedLeads.forEach(l => {
+        const d = toISTDateStr(l.createdAt);
+        if (!dailyMap.has(d)) dailyMap.set(d, { date: d, newLeads: 0, onboarded: 0, wonValue: 0 });
+        dailyMap.get(d).newLeads += 1;
+      });
+      periodOnboardedLeads.forEach(l => {
+        const d = toISTDateStr(getWonTimestamp(l));
+        if (!dailyMap.has(d)) dailyMap.set(d, { date: d, newLeads: 0, onboarded: 0, wonValue: 0 });
+        dailyMap.get(d).onboarded += 1;
+        dailyMap.get(d).wonValue += num(l.finalPrice || l.proposalAmount || l.expectedPrice);
+      });
+    }
+    const dailyBreakdown = Array.from(dailyMap.values()).sort((a, b) => a.date.localeCompare(b.date));
+
+    const periodLeadsList = periodActivityLeads.map(l => ({
+      _id: l._id,
+      leadCode: l.leadCode,
+      companyName: l.companyName,
+      contactPerson: l.contactPerson || '—',
+      phone: l.phone || '—',
+      source: l.source || 'Manual',
+      category: l.categoryId?.name || 'Uncategorized',
+      stage: l.stage,
+      salesperson: l.assignedToId?.name || l.createdById?.name || 'Unassigned',
+      expectedPrice: num(l.expectedPrice),
+      proposalAmount: num(l.proposalAmount),
+      finalPrice: num(l.finalPrice),
+      createdAt: l.createdAt,
+      updatedAt: l.updatedAt,
+    }));
+
+    res.json({
+      mode,
+      period: mode === 'daily' ? dateParam : monthParam,
+      summary: {
+        newLeads: periodCreatedLeads.length,
+        activeInPeriod: periodActivityLeads.length,
+        totalActivePipeline: activeLeads.length,
+        onboardedCount: periodOnboardedLeads.length,
+        allTimeWonCount: wonLeadsAll.length,
+        lostCount: periodLostLeads.length,
+        conversionRate,
+        expectedPipelineValue,
+        proposalPipelineValue,
+        wonSalesValue,
+        totalActivePipelineValue,
+      },
+      stageBreakdown,
+      onboarding,
+      salespersonPerformance,
+      dailyBreakdown,
+      leads: periodLeadsList,
+    });
+  } catch (err) {
+    console.error('[Sales] getSalesReport error:', err);
+    res.status(500).json({ message: 'Failed to generate sales report.' });
+  }
+};

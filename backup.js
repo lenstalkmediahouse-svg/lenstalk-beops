@@ -20,8 +20,17 @@ const { MongoClient } = require('mongodb');
 const fs = require('fs');
 const path = require('path');
 
-const MONGO_URI = process.env.MONGO_URI;
-const DB_NAME   = 'lenstalk_os';
+const config = require('./src/config');
+const MONGO_URI = process.env.MONGO_URI || config.mongoUri;
+const parsedDbName = (() => {
+  try {
+    const p = new URL(MONGO_URI).pathname.replace(/^\//, '');
+    return p || 'lenstalk_os';
+  } catch {
+    return 'lenstalk_os';
+  }
+})();
+const DB_NAME   = process.env.BACKUP_DB_NAME || parsedDbName;
 const BACKUP_DIR = path.join(__dirname, 'backups');
 
 // Keep last N backups (older ones auto-deleted)

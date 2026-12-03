@@ -63,9 +63,12 @@ const COLLECTION_ACCESS = {
   archive_vault:              ['super_admin', 'admin', 'hr', 'operations_head'],
 
   // Accounts — PHASE 4: Restricted to Accountant, Admin, Super Admin ONLY
+  lenstalk_account_clients_v1:['super_admin', 'admin', 'accountant', 'Accounts', 'Admin', 'Super Admin'],
   lenstalk_account_logs_v1:   ['super_admin', 'admin', 'accountant', 'Accounts', 'Admin', 'Super Admin'],
   // Accounts — Account Slips (project expense sheets)
   lenstalk_account_slips_v1:  ['super_admin', 'admin', 'accountant', 'Accounts', 'Admin', 'Super Admin'],
+  // Accounts — Tax Invoices
+  lenstalk_invoices_v1:       ['super_admin', 'admin', 'accountant', 'Accounts', 'Admin', 'Super Admin'],
   // Salaries — HR and Accounts
   lenstalk_salaries_v1:       ['super_admin', 'admin', 'hr', 'accountant', 'HR System', 'Accounts', 'Admin', 'Super Admin'],
 };

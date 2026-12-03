@@ -20,6 +20,9 @@ router.post('/categories/:id/assign', ctrl.bulkAssignCategory);
 // ── Sales Team (for assign dropdowns) ───────────────────────────────────────
 router.get('/team',                   ctrl.getSalesTeam);
 
+// ── Sales Reports (Daily / Monthly) ─────────────────────────────────────────
+router.get('/report',                 ctrl.getSalesReport);
+
 // ── CSV Export / Import ──────────────────────────────────────────────────────
 router.get('/export',              ctrl.exportCSV);
 router.post('/import',             ctrl.importCSV);

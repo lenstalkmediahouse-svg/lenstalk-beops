@@ -37,6 +37,8 @@ const performanceRoutes = require('./modules/performance/performance.routes');
 const hrReportRoutes = require('./modules/hr-reports/hrReport.routes');
 // Sales Module
 const salesRoutes = require('./modules/sales/sales.routes');
+// Accounts Module (Clients -> Projects -> Transactions + Due Tracker)
+const accountsRoutes = require('./modules/accounts/accounts.routes');
 
 const app = express();
 
@@ -134,6 +136,7 @@ app.use('/api/integrity',             integrityRoutes); // Data integrity health
 app.use('/api/performance',           performanceRoutes); // KPI & employee performance scoring
 app.use('/api/hr-reports',            hrReportRoutes);   // HR daily consolidated reports
 app.use('/api/sales',                 salesRoutes);      // Sales pipeline module
+app.use('/api/accounts',              accountsRoutes);   // Accounts Clients/Projects/Due Tracker
 
 // ── Public: Influencer Self-Registration (no auth required) ──────────────────
 const getGenericModel = require('./modules/generic/generic.model');
