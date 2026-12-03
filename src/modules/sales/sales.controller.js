@@ -856,20 +856,39 @@ function getWonTimestamp(lead) {
   return wonLog?.at || lead.clientId?.createdAt || lead.updatedAt || lead.createdAt;
 }
 
+function getWeekBounds(dateStr) {
+  const d = new Date(`${dateStr}T00:00:00.000Z`);
+  const day = d.getUTCDay(); // 0=Sun..6=Sat
+  const diffToMon = (day + 6) % 7;
+  const start = new Date(d.getTime() - diffToMon * 86400000);
+  const end = new Date(start.getTime() + 6 * 86400000);
+  return {
+    startStr: start.toISOString().slice(0, 10),
+    endStr: end.toISOString().slice(0, 10),
+  };
+}
+
 exports.getSalesReport = async (req, res) => {
   try {
     if (!checkAccess(req, res)) return;
 
-    const mode = req.query.mode === 'daily' ? 'daily' : 'monthly';
+    const rawMode = String(req.query.mode || '').toLowerCase();
+    const mode = ['daily', 'weekly', 'monthly'].includes(rawMode) ? rawMode : 'monthly';
     const todayStr = toISTDateStr(new Date());
     const dateParam = /^\d{4}-\d{2}-\d{2}$/.test(req.query.date || '') ? req.query.date : todayStr;
     const monthParam = /^\d{4}-\d{2}$/.test(req.query.month || '') ? req.query.month : todayStr.slice(0, 7);
+    const hasCustomWeek = /^\d{4}-\d{2}-\d{2}$/.test(req.query.weekStart || '') && /^\d{4}-\d{2}-\d{2}$/.test(req.query.weekEnd || '');
+    const weekBounds = hasCustomWeek
+      ? { startStr: req.query.weekStart, endStr: req.query.weekEnd }
+      : getWeekBounds(dateParam);
     const salespersonFilter = req.query.assignedToId || '';
 
     const inPeriod = (dt) => {
       const s = toISTDateStr(dt);
       if (!s) return false;
-      return mode === 'daily' ? s === dateParam : s.startsWith(monthParam);
+      if (mode === 'daily') return s === dateParam;
+      if (mode === 'weekly') return s >= weekBounds.startStr && s <= weekBounds.endStr;
+      return s.startsWith(monthParam);
     };
 
     // Include WON and LOST leads even if archived so historical conversion/onboarding/revenue reports stay accurate.
@@ -1012,9 +1031,9 @@ exports.getSalesReport = async (req, res) => {
       }))
       .sort((a, b) => b.wonValue - a.wonValue || b.totalLeads - a.totalLeads);
 
-    // Daily trend (for monthly view)
+    // Daily trend (for weekly & monthly views)
     const dailyMap = new Map();
-    if (mode === 'monthly') {
+    if (mode === 'monthly' || mode === 'weekly') {
       periodCreatedLeads.forEach(l => {
         const d = toISTDateStr(l.createdAt);
         if (!dailyMap.has(d)) dailyMap.set(d, { date: d, newLeads: 0, onboarded: 0, wonValue: 0 });
@@ -1053,7 +1072,9 @@ exports.getSalesReport = async (req, res) => {
 
     res.json({
       mode,
-      period: mode === 'daily' ? dateParam : monthParam,
+      period: mode === 'daily' ? dateParam : mode === 'weekly' ? `${weekBounds.startStr}_to_${weekBounds.endStr}` : monthParam,
+      weekStart: mode === 'weekly' ? weekBounds.startStr : undefined,
+      weekEnd: mode === 'weekly' ? weekBounds.endStr : undefined,
       summary: {
         newLeads: periodCreatedLeads.length,
         activeInPeriod: periodActivityLeads.length,
