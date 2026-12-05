@@ -148,7 +148,7 @@ router.use(checkAccountsAccess);
 router.get('/overview', async (req, res) => {
   try {
     const [rawClients, rawLogs, rawSlips] = await Promise.all([
-      AccountClient().find({ isArchived: { $ne: true } }).sort({ clientName: 1 }).lean(),
+      AccountClient().find({ isArchived: { $ne: true } }).sort({ createdAt: -1, _id: -1 }).lean(),
       AccountLog().find({ isArchived: { $ne: true } }).sort({ date: -1, createdAt: -1 }).lean(),
       AccountSlip().find({ isArchived: { $ne: true } }).sort({ date: -1, createdAt: -1 }).lean(),
     ]);
@@ -214,11 +214,27 @@ router.get('/overview', async (req, res) => {
       }
     });
 
+    const getTimeMs = (doc) => {
+      if (!doc) return 0;
+      const dt = doc.createdAt || doc.date || doc.updatedAt;
+      if (dt) {
+        const ms = new Date(dt).getTime();
+        if (Number.isFinite(ms) && ms > 0) return ms;
+      }
+      if (doc._id && /^[a-f0-9]{8}/i.test(String(doc._id))) {
+        return parseInt(String(doc._id).slice(0, 8), 16) * 1000;
+      }
+      return 0;
+    };
+
     const clients = rawClients.map(c => {
       const st = ensureStats(String(c._id));
+      const clientMs = getTimeMs(c);
+      const latestProjMs = st.projects.reduce((max, p) => Math.max(max, getTimeMs(p)), 0);
       return {
         ...c,
         ...st,
+        latestActivityAt: new Date(Math.max(clientMs, latestProjMs)).toISOString(),
       };
     });
 
@@ -496,7 +512,27 @@ router.delete('/projects/:id/payments/:entryId', async (req, res) => {
     const existing = await AccountLog().findById(req.params.id).lean();
     if (!existing) return res.status(404).json({ message: 'Project not found.' });
 
-    const nextEntries = (existing.paymentEntries || []).filter(e => String(e.id) !== String(req.params.entryId));
+    const targetId = String(req.params.entryId);
+    const currentEntries = Array.isArray(existing.paymentEntries) ? existing.paymentEntries : [];
+    let removedEntry = null;
+
+    const nextEntries = currentEntries.filter((e, idx) => {
+      const hasDirectMatch = e && (
+        (e.id !== undefined && e.id !== null && String(e.id) === targetId) ||
+        (e._id !== undefined && e._id !== null && String(e._id) === targetId)
+      );
+      const isFallbackMatch = targetId === `idx_${idx}`;
+      if (!removedEntry && (hasDirectMatch || isFallbackMatch)) {
+        removedEntry = e;
+        return false;
+      }
+      return true;
+    });
+
+    if (!removedEntry) {
+      return res.status(404).json({ message: 'Payment entry not found.' });
+    }
+
     const financial = buildProjectWriteFields({ paymentEntries: nextEntries }, existing);
 
     const updated = await AccountLog().findByIdAndUpdate(
@@ -504,6 +540,14 @@ router.delete('/projects/:id/payments/:entryId', async (req, res) => {
       { $set: financial },
       { new: true }
     );
+
+    auditLog.write({
+      action: 'DATA_DELETE',
+      actor: req.user?.name || req.user?.loginId || 'Accountant',
+      details: `Removed IN payment ₹${removedEntry?.amount || 0} from "${existing.projectName}" (${existing.clientName})`,
+      module: 'Accounts',
+      ip: req.ip || '—',
+    });
 
     res.json(enrichProject(updated));
   } catch (err) {
