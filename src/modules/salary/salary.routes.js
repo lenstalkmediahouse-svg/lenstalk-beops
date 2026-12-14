@@ -9,15 +9,27 @@ const Salary = () => getModel('salary_slips');
 router.use(authenticate);
 
 /**
- * canReadAllSalary — true if user is a full-read role (admin/hr/accountant)
- * OR was granted Accounts / HR System access via Access Control.
- * This fixes A3: primaryRole=employee + accessRoles=['Accounts'] → sees ledger.
+ * canManageSalary — true if user is a salary-managing role (super_admin/admin/hr/accountant)
+ * OR was granted Accounts / HR System access via Super Admin Access Control.
  */
-function canReadAllSalary(user) {
-  const FULL_READ_ROLES = ['super_admin', 'admin', 'hr', 'accountant'];
-  if (FULL_READ_ROLES.includes(user.primaryRole)) return true;
+function canManageSalary(user) {
+  if (!user) return false;
+  const WRITE_ROLES = ['super_admin', 'admin', 'hr', 'accountant'];
+  if (WRITE_ROLES.includes(user.primaryRole)) return true;
   const ar = user.accessRoles || [];
   return ar.includes('Accounts') || ar.includes('HR System');
+}
+
+function canReadAllSalary(user) {
+  return canManageSalary(user);
+}
+
+function requireSalaryWrite(req, res, next) {
+  if (!req.user) return res.status(401).json({ message: 'Not authenticated.' });
+  if (!canManageSalary(req.user)) {
+    return res.status(403).json({ message: 'Forbidden. Insufficient role.' });
+  }
+  return next();
 }
 
 // GET /api/salary
@@ -43,7 +55,7 @@ router.get('/', async (req, res) => {
 });
 
 // POST /api/salary
-router.post('/', restrictTo('super_admin', 'admin', 'hr'), async (req, res) => {
+router.post('/', requireSalaryWrite, async (req, res) => {
   try {
     const Model = Salary();
     const doc = new Model({ ...req.body, createdBy: req.user._id });
@@ -53,7 +65,7 @@ router.post('/', restrictTo('super_admin', 'admin', 'hr'), async (req, res) => {
 });
 
 // PATCH /api/salary/:id
-router.patch('/:id', restrictTo('super_admin', 'admin', 'hr'), async (req, res) => {
+router.patch('/:id', requireSalaryWrite, async (req, res) => {
   try {
     const Model = Salary();
     const doc = await Model.findByIdAndUpdate(req.params.id, req.body, { new: true });
@@ -63,7 +75,7 @@ router.patch('/:id', restrictTo('super_admin', 'admin', 'hr'), async (req, res) 
 });
 
 // PATCH /api/salary/:id/mark-paid
-router.patch('/:id/mark-paid', restrictTo('super_admin', 'admin', 'hr'), async (req, res) => {
+router.patch('/:id/mark-paid', requireSalaryWrite, async (req, res) => {
   try {
     const Model = Salary();
     const doc = await Model.findByIdAndUpdate(
@@ -77,7 +89,7 @@ router.patch('/:id/mark-paid', restrictTo('super_admin', 'admin', 'hr'), async (
 });
 
 // POST /api/salary/mark-all-paid
-router.post('/mark-all-paid', restrictTo('super_admin', 'admin', 'hr'), async (req, res) => {
+router.post('/mark-all-paid', requireSalaryWrite, async (req, res) => {
   try {
     const Model = Salary();
     const { month } = req.body;
@@ -90,7 +102,7 @@ router.post('/mark-all-paid', restrictTo('super_admin', 'admin', 'hr'), async (r
 });
 
 // PATCH /api/salary/:id/archive  — soft-archive (moves to Archive Vault)
-router.patch('/:id/archive', restrictTo('super_admin', 'admin', 'hr'), async (req, res) => {
+router.patch('/:id/archive', requireSalaryWrite, async (req, res) => {
   try {
     const Model = Salary();
     const doc = await Model.findByIdAndUpdate(
