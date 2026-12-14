@@ -21,8 +21,8 @@ function redactPII(text) {
   return text
     // Redact emails
     .replace(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g, '[EMAIL REDACTED]')
-    // Redact 10+ digit phone numbers (rudimentary)
-    .replace(/\b\d{10,15}\b/g, '[PHONE REDACTED]')
+    // Redact 10+ digit phone numbers while preserving biometric device serial numbers
+    .replace(/(?<![Dd]evice\s|[Ss]erial\s|SN[:=\s-])\b\d{10,15}\b/g, '[PHONE REDACTED]')
     // Redact passwords/tokens if present in JSON-like structures
     .replace(/"(password|token|secret)":\s*"[^"]+"/gi, '"$1": "[REDACTED]"');
 }

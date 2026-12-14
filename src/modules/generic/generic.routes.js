@@ -73,15 +73,47 @@ const COLLECTION_ACCESS = {
   lenstalk_salaries_v1:       ['super_admin', 'admin', 'hr', 'accountant', 'HR System', 'Accounts', 'Admin', 'Super Admin'],
 };
 
+// Strictly block generic CRUD bypass on attendance and biometric collections.
+// Every read/write on attendance/biometric records must flow through dedicated audited routes.
+const BIOMETRIC_AND_ATTENDANCE_COLLECTIONS = new Set([
+  'attendance_records',
+  'biometric_devices',
+  'biometric_agents',
+  'biometric_provisioning_tokens',
+  'biometric_replay_nonces',
+  'biometric_device_users',
+  'biometric_employee_mappings',
+  'raw_biometric_punches',
+  'biometric_shadow_daily',
+  'biometric_sync_runs',
+  'biometric_config_settings',
+]);
+
 // H-4 middleware: check that the user's role is allowed for this collection
 function collectionRoleCheck(req, res, next) {
   const user = req.user;
   if (!user) return res.status(401).json({ message: 'Not authenticated.' });
 
+  const collection = req.params.module;
+
+  if (BIOMETRIC_AND_ATTENDANCE_COLLECTIONS.has(collection)) {
+    if (['POST', 'PATCH', 'PUT', 'DELETE'].includes(req.method) || collection !== 'attendance_records') {
+      auditLog.write({
+        action: 'BLOCKED_GENERIC_ATTENDANCE_BIOMETRIC',
+        actor: user.name || user.loginId || 'Unknown',
+        details: `Blocked generic ${req.method} on protected collection "${collection}"`,
+        module: 'Security',
+        ip: req.ip || '—',
+      });
+      return res.status(403).json({
+        message: `Access denied. Direct generic ${req.method} on "${collection}" is disabled for data integrity; use the dedicated API module.`,
+      });
+    }
+  }
+
   // Super admin and admin always pass
   if (['super_admin', 'admin'].includes(user.primaryRole)) return next();
 
-  const collection = req.params.module;
   const allowedRoles = COLLECTION_ACCESS[collection];
 
   if (!allowedRoles) {

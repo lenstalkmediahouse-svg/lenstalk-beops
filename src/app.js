@@ -5,8 +5,10 @@ const compression = require('compression');
 const mongoose = require('mongoose');
 
 const config = require('./config');
-// Start cron jobs
-require('./cron/renderSheduler');
+// Start cron jobs (disabled cleanly when DISABLE_SCHEDULED_JOBS=true in staging)
+if (process.env.DISABLE_SCHEDULED_JOBS !== 'true') {
+  require('./cron/renderSheduler');
+}
 
 // Route imports
 const authRoutes       = require('./modules/auth/auth.routes');
@@ -39,6 +41,8 @@ const hrReportRoutes = require('./modules/hr-reports/hrReport.routes');
 const salesRoutes = require('./modules/sales/sales.routes');
 // Accounts Module (Clients -> Projects -> Transactions + Due Tracker)
 const accountsRoutes = require('./modules/accounts/accounts.routes');
+// Biometric Attendance Module (Phase 3C)
+const biometricRoutes = require('./modules/biometric/biometric.routes');
 
 const app = express();
 
@@ -90,7 +94,15 @@ const corsOptions = {
 app.use(cors(corsOptions));
 app.use(compression());
 // HIGH-7 FIX: Reduced from 50mb to 1mb default. PDF routes override locally with 10mb.
-app.use(express.json({ limit: '1mb' }));
+// Preserve exact raw bytes on biometric agent requests for HMAC-SHA256 verification.
+app.use(express.json({
+  limit: '1mb',
+  verify: (req, _res, buf) => {
+    if (req.originalUrl && req.originalUrl.startsWith('/api/biometric/agents')) {
+      req.rawBody = buf;
+    }
+  },
+}));
 app.use(express.urlencoded({ extended: true }));
 
 // Reject API requests quickly when MongoDB is unavailable, but allow health checks through
@@ -137,6 +149,7 @@ app.use('/api/performance',           performanceRoutes); // KPI & employee perf
 app.use('/api/hr-reports',            hrReportRoutes);   // HR daily consolidated reports
 app.use('/api/sales',                 salesRoutes);      // Sales pipeline module
 app.use('/api/accounts',              accountsRoutes);   // Accounts Clients/Projects/Due Tracker
+app.use('/api/biometric',             biometricRoutes);  // Secureye Biometric Sync Agent & HR/Admin APIs
 
 // ── Public: Influencer Self-Registration (no auth required) ──────────────────
 const getGenericModel = require('./modules/generic/generic.model');

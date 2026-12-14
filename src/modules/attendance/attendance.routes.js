@@ -1,9 +1,31 @@
 const express = require('express');
 const router = express.Router();
 const { authenticate, restrictTo } = require('../../middleware/auth');
+const auditLog = require('../../middleware/auditLogger');
 const getModel = require('../generic/generic.model');
+const Employee = require('../employees/employee.model');
+const { BiometricConfigSettings } = require('../biometric/biometric.models');
 
 const Att = () => getModel('attendance_records');
+
+// Operations Head intentionally excluded from creating/editing/archiving attendance.
+// Admin & Super Admin remain included pending explicit confirmation in Phase 3C/3E.
+const ATTENDANCE_MANAGER_ROLES = ['super_admin', 'admin', 'hr'];
+const ATTENDANCE_READ_ALL_ROLES = ['super_admin', 'admin', 'hr', 'operations_head'];
+const VALID_STATUSES = ['present', 'late', 'half_day', 'absent', 'weekly_off', 'leave'];
+
+async function isBiometricOnlyActive() {
+  try {
+    const cfg = await BiometricConfigSettings.findOne({ key: 'global' }).lean();
+    return !!(cfg && cfg.biometricAttendanceEnabled === true);
+  } catch {
+    return false;
+  }
+}
+
+function getClientIp(req) {
+  return (req.headers['x-forwarded-for'] || req.ip || '').toString().split(',')[0].trim() || '—';
+}
 
 router.use(authenticate);
 
@@ -14,23 +36,17 @@ router.get('/', async (req, res) => {
     if (req.query.month) filter.month = req.query.month;
     if (req.query.date) filter.date = req.query.date;
     if (req.query.employeeId) filter.employeeId = req.query.employeeId;
-    const isAdminRole = ['super_admin', 'admin', 'hr', 'operations_head'].includes(req.user.primaryRole);
+    const isAdminRole = ATTENDANCE_READ_ALL_ROLES.includes(req.user.primaryRole);
 
-    // scope=personal: force userId filter regardless of role.
-    // Used by HR/Operations users accessing their own "My Attendance" workspace tab.
     const isPersonalScope = req.query.scope === 'personal';
 
     if (isPersonalScope) {
-      // Always scope to the logged-in user's own records
       filter.userId = req.user._id.toString();
     } else if (req.query.userId && isAdminRole) {
-      // Admin filtering by a specific employee's userId
       filter.userId = req.query.userId;
     } else if (!isAdminRole) {
-      // Non-privileged users only see their own records
       filter.userId = req.user._id.toString();
     }
-    // Privileged roles without scope=personal or userId param get all records (HR panel)
 
     const records = await Model.find(filter).sort({ date: -1 });
     res.json(records);
@@ -40,36 +56,87 @@ router.get('/', async (req, res) => {
 router.post('/', authenticate, async (req, res) => {
   try {
     const Model = Att();
+    const isManager = ATTENDANCE_MANAGER_ROLES.includes(req.user.primaryRole);
 
-    // Resolve employeeId: body > user.linkedEmployeeId > fallback
-    // Priority: what HR/admin sends > what's linked on the user account > nothing (will use userId)
+    if (!isManager) {
+      if (await isBiometricOnlyActive()) {
+        return res.status(403).json({
+          message: 'Manual check-in is disabled. Please mark attendance using the biometric machine.',
+        });
+      }
+
+      const selfUserId = req.user._id.toString();
+      const selfEmpId = req.user.linkedEmployeeId ? req.user.linkedEmployeeId.toString() : '';
+
+      // Prevent manipulating another employee's attendance via direct POST
+      if (req.body.userId && String(req.body.userId) !== selfUserId) {
+        return res.status(403).json({ message: 'Forbidden: Employees cannot create attendance records for another user.' });
+      }
+      if (req.body.employeeId && selfEmpId && String(req.body.employeeId) !== selfEmpId) {
+        return res.status(403).json({ message: 'Forbidden: Employees cannot create attendance records for another employee.' });
+      }
+
+      const dateStr = String(req.body.date || '').trim();
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
+        return res.status(400).json({ message: 'Valid date (YYYY-MM-DD) is required.' });
+      }
+
+      const dupFilter = { userId: selfUserId, date: dateStr, isArchived: { $ne: true } };
+      const existing = await Model.findOne(dupFilter);
+      if (existing) {
+        return res.status(409).json({
+          message: 'Attendance already recorded for this date.',
+          existingId: existing._id,
+        });
+      }
+
+      let resolvedName = req.user.name || '';
+      let resolvedCode = '';
+      if (selfEmpId) {
+        const empData = await Employee.findById(selfEmpId).lean();
+        if (empData) {
+          resolvedName = empData.fullName || resolvedName;
+          resolvedCode = empData.employeeCode || '';
+        }
+      }
+
+      const doc = new Model({
+        userId: selfUserId,
+        employeeId: selfEmpId || '',
+        employeeName: resolvedName,
+        employeeCode: resolvedCode,
+        date: dateStr,
+        month: dateStr.slice(0, 7),
+        checkInAt: req.body.checkInAt ? String(req.body.checkInAt).slice(0, 10) : '',
+        checkOutAt: req.body.checkOutAt ? String(req.body.checkOutAt).slice(0, 10) : '',
+        status: 'present',
+        source: 'self_checkin',
+        remarks: req.body.remarks ? String(req.body.remarks).slice(0, 300) : '',
+        isManualOverride: false,
+        createdBy: req.user._id,
+      });
+
+      await doc.save();
+      return res.status(201).json(doc);
+    }
+
+    // Manager path (HR / Admin / Super Admin)
     const providedEmpId = req.body.employeeId || req.user.linkedEmployeeId || null;
+    let targetUserId = req.user._id.toString();
+    let empData = null;
 
-    let targetUserId = req.user._id.toString(); // default to self (for userId field)
-
-    if (providedEmpId && providedEmpId !== req.user._id.toString()) {
-      // Resolve the correct userId for the target employee record
-      const Employee = require('../employees/employee.model');
-      const empData = await Employee.findById(providedEmpId);
+    if (providedEmpId) {
+      empData = await Employee.findById(providedEmpId).lean();
       if (empData && empData.userId) {
         targetUserId = empData.userId.toString();
       }
     }
 
-    const doc = new Model({
-      ...req.body,
-      userId:       targetUserId,
-      // ✅ Use the resolved employee record _id (not the login user _id)
-      employeeId:   providedEmpId || '',
-      employeeName: req.body.employeeName || req.user.name,
-      createdBy:    req.user._id,
-    });
-
-    // ✅ Prevent duplicate attendance entries for the same userId + date (server-side guard)
-    // This blocks duplicates even if frontend loading state is bypassed or API is called directly.
-    const dateStr = req.body.date;
-    if (dateStr && targetUserId) {
-      const existing = await Model.findOne({ userId: targetUserId, date: dateStr });
+    const dateStr = String(req.body.date || '').trim();
+    if (dateStr) {
+      const dupOr = [{ userId: targetUserId }];
+      if (providedEmpId) dupOr.push({ employeeId: String(providedEmpId) });
+      const existing = await Model.findOne({ $or: dupOr, date: dateStr, isArchived: { $ne: true } });
       if (existing) {
         return res.status(409).json({
           message: 'Attendance already recorded for this date.',
@@ -78,64 +145,260 @@ router.post('/', authenticate, async (req, res) => {
       }
     }
 
+    const status = VALID_STATUSES.includes(req.body.status) ? req.body.status : 'present';
+    const reason = String(req.body.correctionReason || req.body.reason || req.body.remarks || 'Created by HR/Admin').trim().slice(0, 300);
+
+    const {
+      isManualOverride: _ignored1,
+      correctionHistory: _ignored2,
+      biometricLocked: _ignored3,
+      ...restBody
+    } = req.body;
+
+    const doc = new Model({
+      ...restBody,
+      userId: targetUserId,
+      employeeId: providedEmpId ? String(providedEmpId) : '',
+      employeeName: (empData && empData.fullName) || req.body.employeeName || req.user.name,
+      employeeCode: (empData && empData.employeeCode) || req.body.employeeCode || '',
+      month: dateStr ? dateStr.slice(0, 7) : (req.body.month || ''),
+      status,
+      source: req.body.source || 'manual',
+      isManualOverride: true,
+      lastManualCorrectionAt: new Date(),
+      lastManualCorrectionBy: req.user._id,
+      correctionHistory: [{
+        editedAt: new Date().toISOString(),
+        editedBy: req.user._id.toString(),
+        editedByName: req.user.name || req.user.loginId || 'HR/Admin',
+        editedByRole: req.user.primaryRole,
+        reason,
+        previousStatus: null,
+        newStatus: status,
+        previousCheckInAt: null,
+        newCheckInAt: req.body.checkInAt || '',
+        previousCheckOutAt: null,
+        newCheckOutAt: req.body.checkOutAt || '',
+      }],
+      createdBy: req.user._id,
+    });
+
     await doc.save();
+
+    auditLog.write({
+      action: 'ATTENDANCE_MANUAL_CREATE',
+      actor: req.user.name || req.user.loginId,
+      details: `Created attendance for ${doc.employeeName} (${doc.date}) status=${doc.status} | Reason: ${reason}`,
+      module: 'HR',
+      ip: getClientIp(req),
+    });
+
     res.status(201).json(doc);
-  } catch (err) { res.status(400).json({ message: err.message }); }
+  } catch (err) {
+    if (err && err.code === 11000) {
+      return res.status(409).json({ message: 'Attendance already recorded for this date.' });
+    }
+    res.status(400).json({ message: err.message });
+  }
 });
 
-// HIGH-5 FIX: Added ownership check and field protection.
-// Previously any authenticated user could PATCH any attendance record — including other employees' records.
+/**
+ * PATCH /api/attendance/:id/hr-correction
+ * Dedicated audited endpoint requiring explicit reason and preserving immutable override history.
+ */
+router.patch('/:id/hr-correction', authenticate, restrictTo(...ATTENDANCE_MANAGER_ROLES), async (req, res) => {
+  try {
+    const Model = Att();
+    const existing = await Model.findById(req.params.id);
+    if (!existing) return res.status(404).json({ message: 'Record not found.' });
+
+    const reason = String(req.body.correctionReason || req.body.reason || '').trim();
+    if (reason.length < 3) {
+      return res.status(400).json({ message: 'correctionReason (minimum 3 characters) is required for HR attendance corrections.' });
+    }
+
+    const updates = {
+      isManualOverride: true,
+      lastManualCorrectionAt: new Date(),
+      lastManualCorrectionBy: req.user._id,
+    };
+    if (req.body.status !== undefined) {
+      if (!VALID_STATUSES.includes(req.body.status)) {
+        return res.status(400).json({ message: 'Invalid attendance status.' });
+      }
+      updates.status = req.body.status;
+    }
+    if (req.body.checkInAt !== undefined) updates.checkInAt = String(req.body.checkInAt).slice(0, 10);
+    if (req.body.checkOutAt !== undefined) updates.checkOutAt = String(req.body.checkOutAt).slice(0, 10);
+    if (req.body.remarks !== undefined) updates.remarks = String(req.body.remarks).slice(0, 500);
+
+    const historyEntry = {
+      editedAt: new Date().toISOString(),
+      editedBy: req.user._id.toString(),
+      editedByName: req.user.name || req.user.loginId || 'HR/Admin',
+      editedByRole: req.user.primaryRole,
+      reason: reason.slice(0, 300),
+      previousStatus: existing.status || '',
+      newStatus: updates.status !== undefined ? updates.status : existing.status,
+      previousCheckInAt: existing.checkInAt || '',
+      newCheckInAt: updates.checkInAt !== undefined ? updates.checkInAt : existing.checkInAt,
+      previousCheckOutAt: existing.checkOutAt || '',
+      newCheckOutAt: updates.checkOutAt !== undefined ? updates.checkOutAt : existing.checkOutAt,
+    };
+
+    const doc = await Model.findByIdAndUpdate(
+      req.params.id,
+      { $set: updates, $push: { correctionHistory: historyEntry } },
+      { returnDocument: 'after' }
+    );
+
+    auditLog.write({
+      action: 'ATTENDANCE_HR_CORRECTION',
+      actor: req.user.name || req.user.loginId,
+      details: `HR correction on ${doc.employeeName} (${doc.date}) -> status=${doc.status} | Reason: ${reason}`,
+      module: 'HR',
+      ip: getClientIp(req),
+    });
+
+    res.json(doc);
+  } catch (err) {
+    res.status(400).json({ message: err.message });
+  }
+});
+
 router.patch('/:id', authenticate, async (req, res) => {
   try {
     const Model = Att();
-    const isAdminRole = ['super_admin', 'admin', 'hr', 'operations_head'].includes(req.user.primaryRole);
+    const isManager = ATTENDANCE_MANAGER_ROLES.includes(req.user.primaryRole);
+    const existing = await Model.findById(req.params.id);
+    if (!existing) return res.status(404).json({ message: 'Record not found.' });
 
-    if (!isAdminRole) {
-      // Non-privileged users can only update their own records
-      const existing = await Model.findById(req.params.id);
-      if (!existing) return res.status(404).json({ message: 'Record not found.' });
+    if (!isManager) {
+      if (await isBiometricOnlyActive()) {
+        return res.status(403).json({
+          message: 'Manual attendance updates are disabled. Please mark attendance using the biometric machine.',
+        });
+      }
       if (existing.userId !== req.user._id.toString()) {
         return res.status(403).json({ message: 'Forbidden: You can only edit your own attendance records.' });
       }
-      // Also block them from changing sensitive fields
-      const { status, source, employeeId, employeeName, employeeCode, createdBy, ...safeFields } = req.body;
-      const doc = await Model.findByIdAndUpdate(req.params.id, safeFields, { new: true });
-      if (!doc) return res.status(404).json({ message: 'Record not found.' });
+      if (existing.isManualOverride === true || existing.source === 'biometric' || existing.source === 'hr_correction') {
+        return res.status(403).json({ message: 'Forbidden: Biometric or HR-corrected attendance records cannot be altered by employees.' });
+      }
+
+      // Strict employee self-update whitelist
+      const safeFields = {};
+      if (req.body.checkOutAt !== undefined) {
+        safeFields.checkOutAt = String(req.body.checkOutAt).slice(0, 10);
+      }
+      if (req.body.checkInAt !== undefined && !existing.checkInAt) {
+        safeFields.checkInAt = String(req.body.checkInAt).slice(0, 10);
+      }
+      if (req.body.remarks !== undefined) {
+        safeFields.remarks = String(req.body.remarks).slice(0, 300);
+      }
+
+      if (Object.keys(safeFields).length === 0) {
+        return res.status(403).json({ message: 'Forbidden: Employees cannot modify restricted attendance fields.' });
+      }
+
+      const doc = await Model.findByIdAndUpdate(req.params.id, { $set: safeFields }, { new: true });
       return res.json(doc);
     }
 
-    const doc = await Model.findByIdAndUpdate(req.params.id, req.body, { new: true });
-    if (!doc) return res.status(404).json({ message: 'Record not found.' });
+    // Manager edit (HR / Admin / Super Admin)
+    // Allow clean Super Admin Archive Vault restore (only resetting isArchived: false) without requiring HR override reason
+    const isArchiveRestoreOnly =
+      req.user?.primaryRole === 'super_admin' &&
+      req.body.isArchived === false &&
+      req.body.status === undefined &&
+      req.body.checkInAt === undefined &&
+      req.body.checkOutAt === undefined;
+
+    if (isArchiveRestoreOnly) {
+      const doc = await Model.findByIdAndUpdate(
+        req.params.id,
+        { $set: { isArchived: false, archivedAt: null } },
+        { returnDocument: 'after' }
+      );
+      auditLog.write({
+        action: 'ATTENDANCE_RESTORE',
+        actor: req.user.name || req.user.loginId,
+        details: `Restored attendance record ${doc._id} (${doc.employeeName}, ${doc.date}) from Archive Vault`,
+        module: 'HR',
+        ip: getClientIp(req),
+      });
+      return res.json(doc);
+    }
+
+    const explicitReason = String(req.body.correctionReason || req.body.reason || req.body.remarks || '').trim();
+    if ((existing.source === 'biometric' || existing.biometricLocked) && explicitReason.length < 3) {
+      return res.status(400).json({ message: 'correctionReason or remarks (min 3 chars) is required when overriding a biometric record.' });
+    }
+
+    const reason = explicitReason || 'HR/Admin attendance edit';
+    const {
+      _id: _i1,
+      correctionHistory: _i2,
+      isManualOverride: _i3,
+      createdBy: _i4,
+      ...restBody
+    } = req.body;
+
+    const historyEntry = {
+      editedAt: new Date().toISOString(),
+      editedBy: req.user._id.toString(),
+      editedByName: req.user.name || req.user.loginId || 'HR/Admin',
+      editedByRole: req.user.primaryRole,
+      reason: reason.slice(0, 300),
+      previousStatus: existing.status || '',
+      newStatus: restBody.status !== undefined ? restBody.status : existing.status,
+      previousCheckInAt: existing.checkInAt || '',
+      newCheckInAt: restBody.checkInAt !== undefined ? restBody.checkInAt : existing.checkInAt,
+      previousCheckOutAt: existing.checkOutAt || '',
+      newCheckOutAt: restBody.checkOutAt !== undefined ? restBody.checkOutAt : existing.checkOutAt,
+    };
+
+    const doc = await Model.findByIdAndUpdate(
+      req.params.id,
+      {
+        $set: {
+          ...restBody,
+          isManualOverride: true,
+          lastManualCorrectionAt: new Date(),
+          lastManualCorrectionBy: req.user._id,
+        },
+        $push: { correctionHistory: historyEntry },
+      },
+      { new: true }
+    );
+
+    auditLog.write({
+      action: 'ATTENDANCE_MANUAL_UPDATE',
+      actor: req.user.name || req.user.loginId,
+      details: `Updated attendance for ${doc.employeeName} (${doc.date}) -> status=${doc.status} | Reason: ${reason}`,
+      module: 'HR',
+      ip: getClientIp(req),
+    });
+
     res.json(doc);
   } catch (err) { res.status(400).json({ message: err.message }); }
 });
 
-/**
- * POST /api/attendance/auto-mark-absents
- * HR triggers this to mark absent for all active employees who have no record on a given date.
- * Body: { date: 'YYYY-MM-DD', employeeIds: [...] }  (employeeIds = all active employees from HR)
- */
-router.post('/auto-mark-absents', authenticate, async (req, res) => {
-  const allowed = ['super_admin', 'admin', 'hr'];
-  if (!allowed.includes(req.user.primaryRole)) {
-    return res.status(403).json({ message: 'Only HR/Admin can trigger absent marking.' });
-  }
+router.post('/auto-mark-absents', authenticate, restrictTo(...ATTENDANCE_MANAGER_ROLES), async (req, res) => {
   try {
     const Model = Att();
-    const { date, employees } = req.body; // employees: [{ _id, fullName, employeeCode }]
+    const { date, employees } = req.body;
     if (!date || !Array.isArray(employees) || employees.length === 0) {
       return res.status(400).json({ message: 'date and employees array required.' });
     }
-    // Find which employees already have a record on this date
-    const existing = await Model.find({ date: { $regex: `^${date}` } });
+    const existing = await Model.find({ date: { $regex: `^${date}` }, isArchived: { $ne: true } });
     const existingIds = new Set(existing.map(r => r.employeeId?.toString()));
 
-    const Employee = require('../employees/employee.model');
     const created = [];
     for (const emp of employees) {
       if (!existingIds.has(emp._id?.toString())) {
         let targetUserId = null;
-        // Try to get userId to ensure it shows in employee's My Attendance
         const empData = await Employee.findById(emp._id);
         if (empData && empData.userId) targetUserId = empData.userId.toString();
 
@@ -145,6 +408,7 @@ router.post('/auto-mark-absents', authenticate, async (req, res) => {
           employeeName: emp.fullName || emp.name,
           employeeCode: emp.employeeCode || '',
           date,
+          month: String(date).slice(0, 7),
           status: 'absent',
           source: 'auto_absent',
           checkInAt: '',
@@ -160,21 +424,26 @@ router.post('/auto-mark-absents', authenticate, async (req, res) => {
   } catch (err) { res.status(500).json({ message: err.message }); }
 });
 
-// Soft-archive a record (marks isArchived:true so it appears in Archive Vault)
-router.patch('/:id/archive', authenticate, restrictTo('super_admin', 'admin', 'hr'), async (req, res) => {
+router.patch('/:id/archive', authenticate, restrictTo(...ATTENDANCE_MANAGER_ROLES), async (req, res) => {
   try {
     const Model = Att();
     const doc = await Model.findByIdAndUpdate(req.params.id, { isArchived: true, archivedAt: new Date().toISOString() }, { new: true });
     if (!doc) return res.status(404).json({ message: 'Record not found.' });
+    auditLog.write({
+      action: 'ATTENDANCE_ARCHIVE',
+      actor: req.user.name || req.user.loginId,
+      details: `Archived attendance ${doc._id} (${doc.employeeName}, ${doc.date})`,
+      module: 'HR',
+      ip: getClientIp(req),
+    });
     res.json(doc);
   } catch (err) { res.status(500).json({ message: err.message }); }
 });
 
-router.delete('/:id', authenticate, restrictTo('super_admin', 'admin', 'hr'), async (req, res) => {
+router.delete('/:id', authenticate, restrictTo(...ATTENDANCE_MANAGER_ROLES), async (req, res) => {
   try {
     const Model = Att();
     if (req.query.permanent === 'true') {
-      // Permanent delete — SUPER ADMIN ONLY
       if (req.user?.primaryRole !== 'super_admin') {
         return res.status(403).json({ message: 'Forbidden: Permanent delete is restricted to Super Admin only.' });
       }

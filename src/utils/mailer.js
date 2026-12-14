@@ -17,6 +17,10 @@ const transporter = nodemailer.createTransport({
  * @param {string} loginId    - Super Admin login ID (for security reference)
  */
 async function sendPasswordResetEmail(toEmail, resetLink, userName = 'Super Admin', userId = '', loginId = '') {
+  if (process.env.DISABLE_OUTGOING_NOTIFICATIONS === 'true') {
+    console.log('[Mailer] Outgoing email suppressed (DISABLE_OUTGOING_NOTIFICATIONS=true).');
+    return { suppressed: true };
+  }
   const mailOptions = {
     from: process.env.MAIL_FROM || `"Lenstalk OS" <${process.env.EMAIL_USER}>`,
     to: toEmail,
