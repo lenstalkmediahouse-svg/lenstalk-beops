@@ -837,7 +837,7 @@ router.get('/raw-punches', restrictTo('super_admin', 'admin', 'hr'), async (req,
  * POST /api/biometric/manual-sync
  * Queues a manual sync request for the Windows agent (signals clearly if PC is offline).
  */
-router.post('/manual-sync', restrictTo('super_admin', 'admin', 'hr'), async (req, res) => {
+router.post('/manual-sync', restrictTo('super_admin', 'hr'), async (req, res) => {
   try {
     const { deviceSerial = '2404021927', forceFullResync = false } = req.body || {};
     const serial = String(deviceSerial).trim();
@@ -970,7 +970,7 @@ router.get('/mappings/history', restrictTo('super_admin', 'admin', 'hr'), async 
  * POST /api/biometric/mappings
  * Creates a device-scoped employee mapping with effective date & duplicate protection.
  */
-router.post('/mappings', restrictTo('super_admin', 'admin', 'hr'), async (req, res) => {
+router.post('/mappings', restrictTo('super_admin', 'hr'), async (req, res) => {
   try {
     const {
       deviceSerial = '2404021927',
@@ -1035,7 +1035,7 @@ router.post('/mappings', restrictTo('super_admin', 'admin', 'hr'), async (req, r
  * closes the prior mapping with effectiveTo=effDate and opens the replacement mapping with effectiveFrom=effDate,
  * so historical punches strictly retain their original mapping assignment.
  */
-router.patch('/mappings/:id', restrictTo('super_admin', 'admin', 'hr'), async (req, res) => {
+router.patch('/mappings/:id', restrictTo('super_admin', 'hr'), async (req, res) => {
   try {
     const { employeeId, effectiveFrom, reason = 'Mapping updated by HR' } = req.body || {};
     if (!employeeId || !mongoose.isValidObjectId(employeeId)) {
@@ -1112,7 +1112,7 @@ router.patch('/mappings/:id', restrictTo('super_admin', 'admin', 'hr'), async (r
  * POST /api/biometric/mappings/:id/unmap
  * Closes active mapping cleanly while preserving mapping history with effectiveTo timestamp.
  */
-router.post('/mappings/:id/unmap', restrictTo('super_admin', 'admin', 'hr'), async (req, res) => {
+router.post('/mappings/:id/unmap', restrictTo('super_admin', 'hr'), async (req, res) => {
   try {
     const { reason = 'Unmapped by HR', effectiveTo } = req.body || {};
     const endDate = effectiveTo ? new Date(effectiveTo) : new Date();

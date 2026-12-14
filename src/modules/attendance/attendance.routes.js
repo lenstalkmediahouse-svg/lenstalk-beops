@@ -10,7 +10,7 @@ const Att = () => getModel('attendance_records');
 
 // Operations Head intentionally excluded from creating/editing/archiving attendance.
 // Admin & Super Admin remain included pending explicit confirmation in Phase 3C/3E.
-const ATTENDANCE_MANAGER_ROLES = ['super_admin', 'admin', 'hr'];
+const ATTENDANCE_MANAGER_ROLES = ['super_admin', 'hr'];
 const ATTENDANCE_READ_ALL_ROLES = ['super_admin', 'admin', 'hr', 'operations_head'];
 const VALID_STATUSES = ['present', 'late', 'half_day', 'absent', 'weekly_off', 'leave'];
 
@@ -59,6 +59,11 @@ router.post('/', authenticate, async (req, res) => {
     const isManager = ATTENDANCE_MANAGER_ROLES.includes(req.user.primaryRole);
 
     if (!isManager) {
+      if (['admin', 'operations_head'].includes(req.user.primaryRole)) {
+        return res.status(403).json({
+          message: 'Forbidden: Admin and Operations Head have view-only access to attendance.',
+        });
+      }
       if (await isBiometricOnlyActive()) {
         return res.status(403).json({
           message: 'Manual check-in is disabled. Please mark attendance using the biometric machine.',
@@ -274,6 +279,11 @@ router.patch('/:id', authenticate, async (req, res) => {
     if (!existing) return res.status(404).json({ message: 'Record not found.' });
 
     if (!isManager) {
+      if (['admin', 'operations_head'].includes(req.user.primaryRole)) {
+        return res.status(403).json({
+          message: 'Forbidden: Admin and Operations Head have view-only access to attendance.',
+        });
+      }
       if (await isBiometricOnlyActive()) {
         return res.status(403).json({
           message: 'Manual attendance updates are disabled. Please mark attendance using the biometric machine.',
