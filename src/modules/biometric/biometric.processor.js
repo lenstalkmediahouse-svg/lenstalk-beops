@@ -1,4 +1,5 @@
 const {
+  BiometricConfigSettings,
   BiometricEmployeeMapping,
   RawBiometricPunch,
   BiometricShadowDaily,
@@ -6,6 +7,39 @@ const {
 const getGenericModel = require('../generic/generic.model');
 
 const IST_OFFSET_MS = 330 * 60 * 1000; // Asia/Kolkata (+05:30)
+
+const DEFAULT_ATTENDANCE_POLICY = {
+  fullDayMinutes: 480,       // 8 hours
+  halfDayMinutes: 240,       // 4 hours
+  minCheckoutGapMinutes: 30, // 30 minutes minimum gap from first check-in
+  debounceMinutes: 2,        // 2 minutes repeated punch debounce
+  syncIntervalSeconds: 300,  // 5 minutes device poll
+  heartbeatIntervalSeconds: 15,
+  dashboardRefreshSeconds: 15,
+  timezone: 'Asia/Kolkata',
+};
+
+function normalizePolicy(rawCfg) {
+  const c = rawCfg || {};
+  const halfDay = Number.isFinite(Number(c.halfDayMinutes)) ? Math.max(30, Number(c.halfDayMinutes)) : DEFAULT_ATTENDANCE_POLICY.halfDayMinutes;
+  const fullDay = Number.isFinite(Number(c.fullDayMinutes)) ? Math.max(halfDay, Number(c.fullDayMinutes)) : DEFAULT_ATTENDANCE_POLICY.fullDayMinutes;
+  const minGap = Number.isFinite(Number(c.minCheckoutGapMinutes)) ? Math.max(0, Number(c.minCheckoutGapMinutes)) : DEFAULT_ATTENDANCE_POLICY.minCheckoutGapMinutes;
+  const debounce = Number.isFinite(Number(c.debounceMinutes)) ? Math.max(0, Number(c.debounceMinutes)) : DEFAULT_ATTENDANCE_POLICY.debounceMinutes;
+  const syncSec = Number.isFinite(Number(c.syncIntervalSeconds)) ? Math.max(60, Number(c.syncIntervalSeconds)) : DEFAULT_ATTENDANCE_POLICY.syncIntervalSeconds;
+  const hbSec = Number.isFinite(Number(c.heartbeatIntervalSeconds)) ? Math.max(10, Number(c.heartbeatIntervalSeconds)) : DEFAULT_ATTENDANCE_POLICY.heartbeatIntervalSeconds;
+  const dashSec = Number.isFinite(Number(c.dashboardRefreshSeconds)) ? Math.max(5, Number(c.dashboardRefreshSeconds)) : DEFAULT_ATTENDANCE_POLICY.dashboardRefreshSeconds;
+
+  return {
+    fullDayMinutes: fullDay,
+    halfDayMinutes: halfDay,
+    minCheckoutGapMinutes: minGap,
+    debounceMinutes: debounce,
+    syncIntervalSeconds: syncSec,
+    heartbeatIntervalSeconds: hbSec,
+    dashboardRefreshSeconds: dashSec,
+    timezone: String(c.timezone || DEFAULT_ATTENDANCE_POLICY.timezone),
+  };
+}
 
 /**
  * Converts a Date or ISO timestamp into deterministic Asia/Kolkata (+05:30) calendar fields.
@@ -28,10 +62,25 @@ function toIstParts(dateInput) {
   };
 }
 
+function monthLabelFromYYYYMM(ym) {
+  const parts = String(ym || '').split('-');
+  if (parts.length !== 2) return '';
+  const y = Number(parts[0]);
+  const m = Number(parts[1]);
+  if (!y || !m) return '';
+  return new Date(Date.UTC(y, m - 1, 1)).toLocaleString('en-US', { month: 'long', timeZone: 'UTC' }) + ' ' + y;
+}
+
+function formatDuration(minutes) {
+  if (!Number.isFinite(minutes) || minutes <= 0) return '—';
+  const h = Math.floor(minutes / 60);
+  const m = minutes % 60;
+  return `${h}h ${m}m`;
+}
+
 function findMappingForPunch(mappingsList, punchTimeUtc) {
   if (!Array.isArray(mappingsList) || mappingsList.length === 0) return null;
   const t = new Date(punchTimeUtc).getTime();
-  // Prefer currently active mapping when effectiveFrom <= punchTime, or historical mapping spanning punchTime
   let matched = null;
   for (const m of mappingsList) {
     if (m.isArchived) continue;
@@ -47,8 +96,150 @@ function findMappingForPunch(mappingsList, punchTimeUtc) {
 }
 
 /**
- * Shadow-mode processor: synthesizes daily summaries into `biometric_shadow_daily`
- * ONLY. Never creates, modifies, or overwrites `attendance_records`, salary slips, or KPIs.
+ * Pure First-In, Last-Out (FILO) daily biometric attendance calculator.
+ * - Preserves all raw punches independently.
+ * - Applies repeated-punch debounce (default 2m).
+ * - Requires minimum checkout gap from first check-in (default 30m).
+ * - Never locks checkout after 4h or 8h; always takes latest eligible punch.
+ * - Flags short duration, within-gap punches, and single-punch missing checkout for HR review.
+ */
+function calculateDailyFiloFromPunches(dayPunches, policyInput, context = {}) {
+  const policy = normalizePolicy(policyInput);
+  const sorted = [...(dayPunches || [])].sort(
+    (a, b) => new Date(a.punchTimeUtc).getTime() - new Date(b.punchTimeUtc).getTime()
+  );
+  if (sorted.length === 0) return null;
+
+  const first = sorted[0];
+  const firstMs = new Date(first.punchTimeUtc).getTime();
+  const firstIst = toIstParts(first.punchTimeUtc);
+  const dateStr = context.dateStr || first.punchDateIst || firstIst.dateStr;
+  const todayIst = context.todayIst || toIstParts(new Date()).dateStr;
+
+  const debounceMs = policy.debounceMinutes * 60 * 1000;
+  const minGapMs = policy.minCheckoutGapMinutes * 60 * 1000;
+
+  let lastKept = first;
+  let debouncedPunchesCount = 0;
+  let ignoredWithinGapCount = 0;
+  const eligibleCheckouts = [];
+
+  for (let i = 1; i < sorted.length; i++) {
+    const p = sorted[i];
+    const pMs = new Date(p.punchTimeUtc).getTime();
+    if (pMs - new Date(lastKept.punchTimeUtc).getTime() < debounceMs) {
+      debouncedPunchesCount++;
+      continue;
+    }
+    lastKept = p;
+    if (pMs - firstMs < minGapMs) {
+      ignoredWithinGapCount++;
+    } else {
+      eligibleCheckouts.push(p);
+    }
+  }
+
+  const checkoutPunch = eligibleCheckouts.length > 0 ? eligibleCheckouts[eligibleCheckouts.length - 1] : null;
+  const checkoutIst = checkoutPunch ? toIstParts(checkoutPunch.punchTimeUtc) : null;
+  const elapsedMinutes = checkoutPunch
+    ? Math.max(0, Math.round((new Date(checkoutPunch.punchTimeUtc).getTime() - firstMs) / 60000))
+    : 0;
+  const durationLabel = checkoutPunch ? formatDuration(elapsedMinutes) : '—';
+
+  const reviewReasons = [];
+  let requiresHrReview = false;
+  let classification = 'CHECKED_IN';
+  let classificationLabel = 'Checked In';
+  let derivedStatus = 'present';
+
+  if (!checkoutPunch) {
+    const isToday = dateStr === todayIst;
+    classification = isToday ? 'CHECKED_IN' : 'MISSING_CHECKOUT';
+    classificationLabel = isToday ? 'Checked In' : 'Missing Checkout';
+    derivedStatus = 'present';
+    if (!isToday) {
+      requiresHrReview = true;
+      reviewReasons.push('Single/missing checkout on completed day');
+    }
+    if (ignoredWithinGapCount > 0) {
+      requiresHrReview = true;
+      reviewReasons.push(
+        `${ignoredWithinGapCount} punch(es) within ${policy.minCheckoutGapMinutes}m checkout gap — review if employee left early`
+      );
+    }
+  } else if (elapsedMinutes >= policy.fullDayMinutes) {
+    classification = 'FULL_DAY_ELIGIBLE';
+    classificationLabel = 'Full Day Eligible';
+    derivedStatus = 'present';
+  } else if (elapsedMinutes >= policy.halfDayMinutes) {
+    classification = 'HALF_DAY_ELIGIBLE';
+    classificationLabel = 'Half Day Eligible';
+    derivedStatus = 'half_day';
+    reviewReasons.push(`Half-day eligible duration (${durationLabel}; < ${Math.floor(policy.fullDayMinutes / 60)}h full day)`);
+  } else {
+    classification = 'SHORT_DURATION';
+    classificationLabel = 'Short Duration';
+    derivedStatus = 'present';
+    requiresHrReview = true;
+    reviewReasons.push(`Short duration (${durationLabel}; < ${Math.floor(policy.halfDayMinutes / 60)}h half-day threshold)`);
+  }
+
+  const existingAtt = context.existingAtt || null;
+  const hasOverride = !!(
+    existingAtt &&
+    (existingAtt.isManualOverride === true ||
+      existingAtt.source === 'hr_correction' ||
+      existingAtt.source === 'manual')
+  );
+
+  const approvedLeave = context.approvedLeave || null;
+  const holiday = context.holiday || null;
+  const finalizedSalarySlip = Boolean(context.finalizedSalarySlip);
+
+  if (approvedLeave) {
+    reviewReasons.push(`Approved ${approvedLeave.leaveType || 'leave'} exists on this date`);
+  }
+  if (holiday) {
+    reviewReasons.push(`Holiday: ${holiday.name}`);
+  }
+  if (finalizedSalarySlip) {
+    reviewReasons.push('Finalized/paid salary slip exists for this month — HR review required before any payroll change');
+  }
+
+  let finalizationState = 'PROVISIONAL';
+  if (hasOverride) finalizationState = 'HR_PROTECTED';
+  else if (finalizedSalarySlip) finalizationState = 'FINALIZED_LOCKED';
+  else if (requiresHrReview) finalizationState = 'HR_REVIEW_REQUIRED';
+
+  return {
+    firstPunchUtc: first.punchTimeUtc,
+    lastPunchUtc: checkoutPunch ? checkoutPunch.punchTimeUtc : null,
+    firstPunchIst: firstIst.timeStr,
+    lastPunchIst: checkoutIst ? checkoutIst.timeStr : '',
+    monthStr: firstIst.monthStr,
+    dateStr,
+    punchCount: sorted.length,
+    eligibleCheckoutCount: eligibleCheckouts.length,
+    ignoredWithinGapCount,
+    debouncedPunchesCount,
+    elapsedMinutes,
+    durationLabel,
+    classification,
+    classificationLabel,
+    requiresHrReview,
+    reviewReasons,
+    approvedLeaveType: approvedLeave ? String(approvedLeave.leaveType || 'leave') : '',
+    holidayName: holiday ? String(holiday.name || '') : '',
+    finalizationState,
+    affectsFinalizedPayroll: finalizedSalarySlip,
+    derivedStatus,
+    hasHrManualOverride: hasOverride,
+  };
+}
+
+/**
+ * Loads policy + existing attendance/leaves/holidays/salary locks and writes biometric_shadow_daily.
+ * NEVER creates, modifies, or overwrites `attendance_records`, `salary_slips`, or KPIs.
  */
 async function processShadowMode({ deviceSerial, biometricUserIds }) {
   const uniqueIds = Array.from(new Set((biometricUserIds || []).map((n) => Number(n)).filter(Number.isFinite)));
@@ -56,11 +247,21 @@ async function processShadowMode({ deviceSerial, biometricUserIds }) {
     return { mappedPunchesUpdated: 0, unmappedPunchesCount: 0, shadowDaysUpdated: 0 };
   }
 
-  const mappings = await BiometricEmployeeMapping.find({
-    deviceSerial,
-    biometricUserId: { $in: uniqueIds },
-    isArchived: false,
-  }).sort({ effectiveFrom: -1 });
+  const [rawCfg, mappings, candidatePunches] = await Promise.all([
+    BiometricConfigSettings.findOne({ key: 'global' }).lean(),
+    BiometricEmployeeMapping.find({
+      deviceSerial,
+      biometricUserId: { $in: uniqueIds },
+      isArchived: false,
+    }).sort({ effectiveFrom: -1 }),
+    RawBiometricPunch.find({
+      deviceSerial,
+      biometricUserId: { $in: uniqueIds },
+      processingStatus: { $in: ['UNMAPPED', 'SHADOW_READY'] },
+    }).sort({ punchTimeUtc: 1 }),
+  ]);
+
+  const policy = normalizePolicy(rawCfg);
 
   const mappingsByBioId = new Map();
   for (const m of mappings) {
@@ -70,19 +271,12 @@ async function processShadowMode({ deviceSerial, biometricUserIds }) {
     mappingsByBioId.get(m.biometricUserId).push(m);
   }
 
-  const candidatePunches = await RawBiometricPunch.find({
-    deviceSerial,
-    biometricUserId: { $in: uniqueIds },
-    processingStatus: { $in: ['UNMAPPED', 'SHADOW_READY'] },
-  }).sort({ punchTimeUtc: 1 });
-
-  const affectedDayKeys = new Map(); // `${employeeId}|${punchDateIst}` -> { employeeId, date, biometricUserId, mapping }
+  const affectedDayKeys = new Map();
   const punchStatusOps = [];
   let unmappedPunchesCount = 0;
 
   for (const p of candidatePunches) {
-    const list = mappingsByBioId.get(p.biometricUserId);
-    const mapping = findMappingForPunch(list, p.punchTimeUtc);
+    const mapping = findMappingForPunch(mappingsByBioId.get(p.biometricUserId), p.punchTimeUtc);
     if (!mapping) {
       unmappedPunchesCount++;
       if (p.processingStatus !== 'UNMAPPED' || p.mappedEmployeeId) {
@@ -130,6 +324,34 @@ async function processShadowMode({ deviceSerial, biometricUserIds }) {
   }
 
   const Att = getGenericModel('attendance_records');
+  const Leaves = getGenericModel('leave_requests');
+  const Holidays = getGenericModel('lenstalk_holidays_v1');
+  const Salary = getGenericModel('salary_slips');
+
+  const todayIst = toIstParts(new Date()).dateStr;
+  const affectedDates = Array.from(new Set(Array.from(affectedDayKeys.values()).map((d) => d.date)));
+  const affectedEmpIds = Array.from(new Set(Array.from(affectedDayKeys.values()).map((d) => d.employeeId.toString())));
+  const affectedMonths = Array.from(new Set(affectedDates.map((d) => d.slice(0, 7))));
+  const affectedMonthLabels = affectedMonths.map(monthLabelFromYYYYMM).filter(Boolean);
+
+  const [existingAtts, holidays, approvedLeaves, paidSlips] = affectedDates.length > 0
+    ? await Promise.all([
+        Att.find({ employeeId: { $in: affectedEmpIds }, date: { $in: affectedDates }, isArchived: { $ne: true } }).lean(),
+        Holidays.find({ date: { $in: affectedDates }, isArchived: { $ne: true } }).lean(),
+        Leaves.find({ employeeId: { $in: affectedEmpIds }, status: 'approved', isArchived: { $ne: true } }).lean(),
+        Salary.find({
+          employeeId: { $in: affectedEmpIds },
+          month: { $in: [...affectedMonths, ...affectedMonthLabels] },
+          status: 'paid',
+          isArchived: { $ne: true },
+        }).lean(),
+      ])
+    : [[], [], [], []];
+
+  const attByEmpDate = new Map(existingAtts.map((a) => [`${String(a.employeeId || '')}|${a.date}`, a]));
+  const holidayByDate = new Map(holidays.map((h) => [h.date, h]));
+  const paidSlipSet = new Set(paidSlips.map((s) => `${String(s.employeeId || '')}|${String(s.month || '')}`));
+
   let shadowDaysUpdated = 0;
 
   for (const dayInfo of affectedDayKeys.values()) {
@@ -141,18 +363,24 @@ async function processShadowMode({ deviceSerial, biometricUserIds }) {
 
     if (dayPunches.length === 0) continue;
 
-    const first = dayPunches[0];
-    const last = dayPunches[dayPunches.length - 1];
-    const firstIst = toIstParts(first.punchTimeUtc);
-    const lastIst = toIstParts(last.punchTimeUtc);
+    const empStr = dayInfo.employeeId.toString();
+    const existingAtt = attByEmpDate.get(`${empStr}|${dayInfo.date}`) || null;
+    const holiday = holidayByDate.get(dayInfo.date) || null;
+    const approvedLeave = approvedLeaves.find(
+      (l) => String(l.employeeId || '') === empStr && l.fromDate <= dayInfo.date && (l.toDate || l.fromDate) >= dayInfo.date
+    ) || null;
+    const ym = dayInfo.date.slice(0, 7);
+    const finalizedSalarySlip = paidSlipSet.has(`${empStr}|${ym}`) || paidSlipSet.has(`${empStr}|${monthLabelFromYYYYMM(ym)}`);
 
-    const existingAtt = await Att.findOne({
-      employeeId: dayInfo.employeeId.toString(),
-      date: dayInfo.date,
-      isArchived: { $ne: true },
+    const filo = calculateDailyFiloFromPunches(dayPunches, policy, {
+      dateStr: dayInfo.date,
+      todayIst,
+      existingAtt,
+      approvedLeave,
+      holiday,
+      finalizedSalarySlip,
     });
-
-    const hasOverride = !!(existingAtt && (existingAtt.isManualOverride === true || existingAtt.source === 'hr_correction' || existingAtt.source === 'manual'));
+    if (!filo) continue;
 
     await BiometricShadowDaily.findOneAndUpdate(
       { employeeId: dayInfo.employeeId, date: dayInfo.date, deviceSerial },
@@ -164,18 +392,31 @@ async function processShadowMode({ deviceSerial, biometricUserIds }) {
           employeeCode: dayInfo.employeeCode,
           employeeName: dayInfo.employeeName,
           date: dayInfo.date,
-          month: firstIst.monthStr,
-          firstPunchUtc: first.punchTimeUtc,
-          lastPunchUtc: last.punchTimeUtc,
-          firstPunchIst: firstIst.timeStr,
-          lastPunchIst: lastIst.timeStr,
-          punchCount: dayPunches.length,
-          derivedStatus: 'present',
+          month: filo.monthStr,
+          firstPunchUtc: filo.firstPunchUtc,
+          lastPunchUtc: filo.lastPunchUtc,
+          firstPunchIst: filo.firstPunchIst,
+          lastPunchIst: filo.lastPunchIst,
+          punchCount: filo.punchCount,
+          eligibleCheckoutCount: filo.eligibleCheckoutCount,
+          ignoredWithinGapCount: filo.ignoredWithinGapCount,
+          debouncedPunchesCount: filo.debouncedPunchesCount,
+          elapsedMinutes: filo.elapsedMinutes,
+          durationLabel: filo.durationLabel,
+          classification: filo.classification,
+          classificationLabel: filo.classificationLabel,
+          requiresHrReview: filo.requiresHrReview,
+          reviewReasons: filo.reviewReasons,
+          approvedLeaveType: filo.approvedLeaveType,
+          holidayName: filo.holidayName,
+          finalizationState: filo.finalizationState,
+          affectsFinalizedPayroll: filo.affectsFinalizedPayroll,
+          derivedStatus: filo.derivedStatus,
           existingAttendanceId: existingAtt ? existingAtt._id : null,
           existingAttendanceStatus: existingAtt ? (existingAtt.status || '') : '',
           existingAttendanceSource: existingAtt ? (existingAtt.source || '') : '',
-          hasHrManualOverride: hasOverride,
-          wouldConflictWithManualOverride: hasOverride,
+          hasHrManualOverride: filo.hasHrManualOverride,
+          wouldConflictWithManualOverride: filo.hasHrManualOverride,
           rawPunchIds: dayPunches.map((x) => x._id),
           computedAt: new Date(),
         },
@@ -193,7 +434,21 @@ async function processShadowMode({ deviceSerial, biometricUserIds }) {
 }
 
 /**
- * Generates non-destructive historical import preview for HR approval.
+ * Recalculates shadow daily records for all mapped biometric IDs on a device (e.g. after policy change).
+ */
+async function recalculateShadowAttendanceForDevice({ deviceSerial }) {
+  const distinctIds = await BiometricEmployeeMapping.distinct('biometricUserId', {
+    deviceSerial,
+    isArchived: false,
+  });
+  if (!distinctIds || distinctIds.length === 0) {
+    return { mappedPunchesUpdated: 0, unmappedPunchesCount: 0, shadowDaysUpdated: 0 };
+  }
+  return processShadowMode({ deviceSerial, biometricUserIds: distinctIds });
+}
+
+/**
+ * Generates non-destructive historical import preview for HR approval using the unified FILO engine.
  */
 async function buildHistoricalImportPreview({ deviceSerial, startDate, endDate }) {
   const filter = { deviceSerial };
@@ -203,11 +458,13 @@ async function buildHistoricalImportPreview({ deviceSerial, startDate, endDate }
     if (endDate) filter.punchDateIst.$lte = endDate;
   }
 
-  const allPunches = await RawBiometricPunch.find(filter).sort({ punchTimeUtc: 1 }).lean();
-  const mappings = await BiometricEmployeeMapping.find({
-    deviceSerial,
-    isArchived: false,
-  }).sort({ effectiveFrom: -1 }).lean();
+  const [rawCfg, allPunches, mappings] = await Promise.all([
+    BiometricConfigSettings.findOne({ key: 'global' }).lean(),
+    RawBiometricPunch.find(filter).sort({ punchTimeUtc: 1 }).lean(),
+    BiometricEmployeeMapping.find({ deviceSerial, isArchived: false }).sort({ effectiveFrom: -1 }).lean(),
+  ]);
+  const policy = normalizePolicy(rawCfg);
+  const todayIst = toIstParts(new Date()).dateStr;
 
   const mappingsByBioId = new Map();
   for (const m of mappings) {
@@ -238,15 +495,10 @@ async function buildHistoricalImportPreview({ deviceSerial, startDate, endDate }
         employeeName: mapping.employeeName || '',
         biometricUserId: p.biometricUserId,
         date: p.punchDateIst,
-        firstPunchUtc: p.punchTimeUtc,
-        lastPunchUtc: p.punchTimeUtc,
-        punchCount: 0,
+        punches: [],
       });
     }
-    const b = dayBuckets.get(key);
-    if (new Date(p.punchTimeUtc) < new Date(b.firstPunchUtc)) b.firstPunchUtc = p.punchTimeUtc;
-    if (new Date(p.punchTimeUtc) > new Date(b.lastPunchUtc)) b.lastPunchUtc = p.punchTimeUtc;
-    b.punchCount += 1;
+    dayBuckets.get(key).punches.push(p);
   }
 
   const Att = getGenericModel('attendance_records');
@@ -257,8 +509,7 @@ async function buildHistoricalImportPreview({ deviceSerial, startDate, endDate }
 
   const existingByEmpDate = new Map();
   for (const rec of existingRecords) {
-    const k = `${String(rec.employeeId || '')}|${rec.date}`;
-    existingByEmpDate.set(k, rec);
+    existingByEmpDate.set(`${String(rec.employeeId || '')}|${rec.date}`, rec);
   }
 
   let readyToCreateDays = 0;
@@ -268,6 +519,12 @@ async function buildHistoricalImportPreview({ deviceSerial, startDate, endDate }
 
   for (const [k, b] of dayBuckets.entries()) {
     const existing = existingByEmpDate.get(k);
+    const filo = calculateDailyFiloFromPunches(b.punches, policy, {
+      dateStr: b.date,
+      todayIst,
+      existingAtt: existing,
+    });
+
     let action = 'CREATE_ATTENDANCE';
     if (existing) {
       if (existing.isManualOverride === true || existing.source === 'hr_correction' || existing.source === 'manual') {
@@ -281,16 +538,19 @@ async function buildHistoricalImportPreview({ deviceSerial, startDate, endDate }
       readyToCreateDays++;
     }
 
-    if (previewRows.length < 300) {
+    if (previewRows.length < 300 && filo) {
       previewRows.push({
         employeeId: b.employeeId,
         employeeCode: b.employeeCode,
         employeeName: b.employeeName,
         biometricUserId: b.biometricUserId,
         date: b.date,
-        firstPunchIst: toIstParts(b.firstPunchUtc).timeStr,
-        lastPunchIst: toIstParts(b.lastPunchUtc).timeStr,
-        punchCount: b.punchCount,
+        firstPunchIst: filo.firstPunchIst,
+        lastPunchIst: filo.lastPunchIst || '—',
+        durationLabel: filo.durationLabel,
+        classificationLabel: filo.classificationLabel,
+        requiresHrReview: filo.requiresHrReview,
+        punchCount: filo.punchCount,
         existingStatus: existing ? (existing.status || '') : null,
         existingSource: existing ? (existing.source || '') : null,
         plannedAction: action,
@@ -302,6 +562,7 @@ async function buildHistoricalImportPreview({ deviceSerial, startDate, endDate }
     deviceSerial,
     startDate: startDate || null,
     endDate: endDate || null,
+    policy,
     summary: {
       totalRawPunches: allPunches.length,
       mappedPunchesCount,
@@ -318,8 +579,12 @@ async function buildHistoricalImportPreview({ deviceSerial, startDate, endDate }
 }
 
 module.exports = {
+  DEFAULT_ATTENDANCE_POLICY,
+  normalizePolicy,
   toIstParts,
   findMappingForPunch,
+  calculateDailyFiloFromPunches,
   processShadowMode,
+  recalculateShadowAttendanceForDevice,
   buildHistoricalImportPreview,
 };

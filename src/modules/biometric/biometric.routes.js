@@ -22,8 +22,11 @@ const {
   authenticateBiometricAgent,
 } = require('./biometric.crypto');
 const {
+  DEFAULT_ATTENDANCE_POLICY,
+  normalizePolicy,
   toIstParts,
   processShadowMode,
+  recalculateShadowAttendanceForDevice,
   buildHistoricalImportPreview,
 } = require('./biometric.processor');
 
@@ -39,7 +42,17 @@ async function getOrInitGlobalConfig() {
       shadowModeOnly: true,
       biometricAttendanceEnabled: false,
       historicalImportCutoffDate: '',
+      ...DEFAULT_ATTENDANCE_POLICY,
     });
+  } else {
+    let patched = false;
+    for (const [k, v] of Object.entries(DEFAULT_ATTENDANCE_POLICY)) {
+      if (cfg[k] === undefined || cfg[k] === null || cfg[k] === '') {
+        cfg[k] = v;
+        patched = true;
+      }
+    }
+    if (patched) await cfg.save();
   }
   return cfg;
 }
@@ -71,12 +84,20 @@ function friendlySyncMessage(run) {
     }
     return err || 'Synchronization encountered an error.';
   }
-  if (run.runType === 'MANUAL_SYNC') return run.errorMessage || 'Manual sync queued by HR/Admin.';
+  if (run.runType === 'MANUAL_SYNC') {
+    if (run.totalReceived > 0 || run.acceptedCount > 0 || run.duplicateCount > 0) {
+      return `Manual sync: ${run.acceptedCount || 0} new punches saved, ${run.duplicateCount || 0} duplicates skipped.`;
+    }
+    return run.errorMessage || 'Manual sync queued by HR/Admin.';
+  }
   if (run.runType === 'USER_SYNC') return `Synced ${run.acceptedCount || 0} employee directory entries from biometric device.`;
   if (run.runType === 'FULL_RESYNC') {
     return `Full buffer verification: ${run.acceptedCount || 0} new punches saved, ${run.duplicateCount || 0} duplicates skipped safely.`;
   }
-  if (run.runType === 'SCHEDULED_INGEST') {
+  if (run.runType === 'STARTUP') {
+    return `Startup catch-up sync: ${run.acceptedCount || 0} new punches saved, ${run.duplicateCount || 0} duplicates skipped.`;
+  }
+  if (run.runType === 'SCHEDULED_INGEST' || run.runType === 'SCHEDULED') {
     return `Scheduled sync: ${run.acceptedCount || 0} new punches saved, ${run.duplicateCount || 0} duplicates skipped.`;
   }
   return run.errorMessage || 'Operation completed.';
@@ -249,6 +270,7 @@ router.post('/agents/heartbeat', authenticateBiometricAgent, async (req, res) =>
       await device.save();
     }
 
+    const cfg = await getOrInitGlobalConfig();
     return res.json({
       success: true,
       data: {
@@ -257,7 +279,8 @@ router.post('/agents/heartbeat', authenticateBiometricAgent, async (req, res) =>
         forceFullResyncRequested: !!(device && device.forceFullResyncRequested),
         deviceIp: device ? device.deviceIp : '',
         devicePort: device ? device.devicePort : 5005,
-        pollIntervalSeconds: device ? device.pollIntervalSeconds : 300,
+        pollIntervalSeconds: device ? device.pollIntervalSeconds : (cfg.syncIntervalSeconds || 300),
+        heartbeatIntervalSeconds: device ? (device.heartbeatIntervalSeconds || cfg.heartbeatIntervalSeconds || 15) : (cfg.heartbeatIntervalSeconds || 15),
       },
     });
   } catch (err) {
@@ -368,11 +391,18 @@ router.post('/agents/ingest-punches', authenticateBiometricAgent, async (req, re
       );
     }
 
+    const completedAt = new Date();
+    const durationMs = Math.max(0, completedAt.getTime() - startedAt.getTime());
+
     // Update device & agent status safely after durable punch write
     const deviceUpdate = {
-      lastSuccessfulSyncAt: new Date(),
+      lastSuccessfulSyncAt: completedAt,
       manualSyncRequested: false,
       forceFullResyncRequested: false,
+      manualSyncState: 'COMPLETED',
+      manualSyncMessage: `Synced ${acceptedCount} new (${duplicateCount} duplicate skipped)`,
+      manualSyncCompletedAt: completedAt,
+      lastSyncDurationMs: durationMs,
     };
     if (telemetry && typeof telemetry === 'object') {
       deviceUpdate.lastTelemetry = {
@@ -409,10 +439,11 @@ router.post('/agents/ingest-punches', authenticateBiometricAgent, async (req, re
       acceptedCount,
       duplicateCount,
       totalReceived: punches.length,
+      durationMs,
       status: 'SUCCESS',
       triggeredBy: agent.agentLabel || agent.agentId,
       startedAt,
-      completedAt: new Date(),
+      completedAt,
     });
 
     return res.json({
@@ -501,6 +532,117 @@ router.post('/agents/sync-users', authenticateBiometricAgent, async (req, res) =
   }
 });
 
+/**
+ * POST /api/biometric/agents/sync-status
+ * Lightweight lifecycle update from agent: SYNCING / COMPLETED / FAILED (even on 0 new punches).
+ */
+router.post('/agents/sync-status', authenticateBiometricAgent, async (req, res) => {
+  try {
+    const agent = req.biometricAgent;
+    const {
+      state = 'COMPLETED',
+      runType = 'SCHEDULED',
+      totalRetrieved = 0,
+      acceptedCount = 0,
+      duplicateCount = 0,
+      durationMs = 0,
+      errorMessage = '',
+      telemetry,
+    } = req.body || {};
+
+    const cleanState = ['SYNCING', 'COMPLETED', 'FAILED'].includes(String(state).toUpperCase())
+      ? String(state).toUpperCase()
+      : 'COMPLETED';
+    const now = new Date();
+    const device = await BiometricDevice.findOne({ deviceSerial: agent.deviceSerial, isArchived: false });
+
+    agent.lastHeartbeatAt = now;
+    agent.lastSeenIp = getClientIp(req);
+
+    if (device && telemetry && typeof telemetry === 'object') {
+      device.lastTelemetry = {
+        reportedSerial: String(telemetry.reportedSerial || ''),
+        productName: String(telemetry.productName || ''),
+        productCode: String(telemetry.productCode || ''),
+        deviceClockLocal: String(telemetry.deviceClockLocal || ''),
+        enrolledUsersCount: Number(telemetry.enrolledUsersCount) || 0,
+        storedAttendanceLogs: Number(telemetry.storedAttendanceLogs) || 0,
+        capacityEstimate: Number(telemetry.capacityEstimate) || device.capacityEstimate,
+        capacityUsedPercent: Number(telemetry.capacityUsedPercent) || 0,
+        deviceWarningThreshold: Number(telemetry.deviceWarningThreshold) || 0,
+        capacityWarning: Boolean(telemetry.capacityWarning),
+        updatedAt: now,
+      };
+    }
+
+    if (cleanState === 'SYNCING') {
+      if (device) {
+        device.manualSyncState = 'SYNCING';
+        device.manualSyncMessage = 'Reading punches from biometric machine...';
+      }
+    } else if (cleanState === 'COMPLETED') {
+      agent.lastSyncAt = now;
+      agent.lastSyncError = '';
+      if (device) {
+        device.lastSuccessfulSyncAt = now;
+        device.manualSyncRequested = false;
+        device.forceFullResyncRequested = false;
+        device.manualSyncState = 'COMPLETED';
+        device.manualSyncCompletedAt = now;
+        device.lastSyncDurationMs = Math.max(0, Number(durationMs) || 0);
+        device.manualSyncMessage = Number(acceptedCount) > 0
+          ? `Completed: ${acceptedCount} new punches saved (${duplicateCount} duplicates skipped).`
+          : `Completed cleanly: 0 new punches (${totalRetrieved} checked on machine).`;
+      }
+      if (Number(acceptedCount) === 0 && (runType === 'MANUAL_SYNC' || runType === 'STARTUP')) {
+        await BiometricSyncRun.create({
+          deviceSerial: agent.deviceSerial,
+          agentId: agent.agentId,
+          runType: runType === 'STARTUP' ? 'STARTUP' : 'MANUAL_SYNC',
+          totalReceived: Number(totalRetrieved) || 0,
+          acceptedCount: 0,
+          duplicateCount: Number(duplicateCount) || 0,
+          durationMs: Math.max(0, Number(durationMs) || 0),
+          status: 'SUCCESS',
+          errorMessage: `Completed cleanly (0 new punches; ${Number(totalRetrieved) || 0} checked on device).`,
+          triggeredBy: agent.agentLabel || agent.agentId,
+          startedAt: new Date(now.getTime() - (Number(durationMs) || 0)),
+          completedAt: now,
+        });
+      }
+    } else if (cleanState === 'FAILED') {
+      const cleanErr = String(errorMessage || 'Device synchronization error').slice(0, 500);
+      agent.lastSyncError = cleanErr;
+      if (device) {
+        device.manualSyncRequested = false;
+        device.manualSyncState = 'FAILED';
+        device.manualSyncCompletedAt = now;
+        device.manualSyncMessage = cleanErr;
+      }
+      await BiometricSyncRun.create({
+        deviceSerial: agent.deviceSerial,
+        agentId: agent.agentId,
+        runType: ['MANUAL_SYNC', 'STARTUP', 'FULL_RESYNC'].includes(runType) ? runType : 'SCHEDULED',
+        totalReceived: Number(totalRetrieved) || 0,
+        acceptedCount: Number(acceptedCount) || 0,
+        duplicateCount: Number(duplicateCount) || 0,
+        durationMs: Math.max(0, Number(durationMs) || 0),
+        status: 'FAILED',
+        errorMessage: cleanErr,
+        triggeredBy: agent.agentLabel || agent.agentId,
+        startedAt: new Date(now.getTime() - (Number(durationMs) || 0)),
+        completedAt: now,
+      });
+    }
+
+    await agent.save();
+    if (device) await device.save();
+    return res.json({ success: true, data: { state: cleanState } });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: err.message });
+  }
+});
+
 // ============================================================================
 // PART 2: HR, ADMIN & SUPER ADMIN MANAGEMENT ENDPOINTS
 // ============================================================================
@@ -517,12 +659,14 @@ router.get('/status', restrictTo('super_admin', 'admin', 'hr'), async (req, res)
     const devices = await BiometricDevice.find({ isArchived: false }).sort({ createdAt: 1 }).lean();
     const activeAgents = await BiometricAgent.find({ status: 'ACTIVE', isArchived: false }).lean();
     const recentRuns = await BiometricSyncRun.find({}).sort({ completedAt: -1 }).limit(15).lean();
-    const [totalRawPunches, unmappedPunchesCount, mappedUsersCount, totalDeviceUsers, failedSyncCount] = await Promise.all([
+    const [totalRawPunches, unmappedPunchesCount, mappedUsersCount, totalDeviceUsers, failedSyncCount, shadowDailyCount, hrReviewRequiredCount] = await Promise.all([
       RawBiometricPunch.countDocuments({}),
       RawBiometricPunch.countDocuments({ processingStatus: 'UNMAPPED' }),
       BiometricEmployeeMapping.countDocuments({ isActive: true, isArchived: false }),
       BiometricDeviceUser.countDocuments({ isArchived: false }),
       BiometricSyncRun.countDocuments({ status: 'FAILED' }),
+      BiometricShadowDaily.countDocuments({}),
+      BiometricShadowDaily.countDocuments({ requiresHrReview: true }),
     ]);
 
     const now = Date.now();
@@ -532,6 +676,7 @@ router.get('/status', restrictTo('super_admin', 'admin', 'hr'), async (req, res)
       agentBySerial.set(a.deviceSerial, { ...a, online });
     }
 
+    const policy = normalizePolicy(cfg);
     const deviceSummaries = devices.map((d) => {
       const a = agentBySerial.get(d.deviceSerial) || null;
       const agentOnline = !!(a && a.online);
@@ -542,11 +687,18 @@ router.get('/status', restrictTo('super_admin', 'admin', 'hr'), async (req, res)
       else if (agentOnline && d.lastSuccessfulSyncAt) connectivityState = 'CONNECTED';
       else if (agentOnline) connectivityState = 'AGENT_ONLINE_PENDING_FIRST_SYNC';
 
+      const pollSec = d.pollIntervalSeconds || policy.syncIntervalSeconds || 300;
+      const nextScheduledSyncAt = (agentOnline && d.lastSuccessfulSyncAt)
+        ? new Date(new Date(d.lastSuccessfulSyncAt).getTime() + pollSec * 1000).toISOString()
+        : null;
+
       return {
         ...d,
         activeAgent: a,
         agentOnline,
         connectivityState,
+        nextScheduledSyncAt,
+        manualSyncState: d.manualSyncState || (d.manualSyncRequested ? 'REQUESTED' : 'IDLE'),
       };
     });
 
@@ -554,6 +706,7 @@ router.get('/status', restrictTo('super_admin', 'admin', 'hr'), async (req, res)
       success: true,
       data: {
         settings: cfg,
+        policy,
         devices: deviceSummaries,
         stats: {
           totalRawPunches,
@@ -562,6 +715,8 @@ router.get('/status', restrictTo('super_admin', 'admin', 'hr'), async (req, res)
           totalDeviceUsers,
           unmappedDeviceUsersCount: Math.max(0, totalDeviceUsers - mappedUsersCount),
           failedSyncCount,
+          shadowDailyCount,
+          hrReviewRequiredCount,
           pendingQueueDepth: activeAgents.reduce((s, a) => s + (a.lastQueueDepth || 0), 0),
         },
         recentRuns: recentRuns.map((r) => ({ ...r, friendlyMessage: friendlySyncMessage(r) })),
@@ -691,14 +846,19 @@ router.post('/manual-sync', restrictTo('super_admin', 'admin', 'hr'), async (req
       return res.status(404).json({ success: false, message: `Device ${serial} is not registered.` });
     }
 
+    const activeAgent = await BiometricAgent.findOne({ deviceSerial: serial, status: 'ACTIVE', isArchived: false }).lean();
+    const agentOnline = !!(activeAgent && activeAgent.lastHeartbeatAt && (Date.now() - new Date(activeAgent.lastHeartbeatAt).getTime()) <= AGENT_ONLINE_THRESHOLD_MS);
+
     device.manualSyncRequested = true;
     device.manualSyncRequestedAt = new Date();
     device.manualSyncRequestedBy = req.user._id;
+    device.manualSyncState = 'REQUESTED';
+    device.manualSyncCompletedAt = null;
+    device.manualSyncMessage = agentOnline
+      ? 'Requested — waiting for Windows agent pickup (~15s).'
+      : 'Office PC offline — queued for automatic sync on reconnection.';
     if (forceFullResync) device.forceFullResyncRequested = true;
     await device.save();
-
-    const activeAgent = await BiometricAgent.findOne({ deviceSerial: serial, status: 'ACTIVE', isArchived: false }).lean();
-    const agentOnline = !!(activeAgent && activeAgent.lastHeartbeatAt && (Date.now() - new Date(activeAgent.lastHeartbeatAt).getTime()) <= AGENT_ONLINE_THRESHOLD_MS);
 
     await BiometricSyncRun.create({
       deviceSerial: serial,
@@ -707,7 +867,7 @@ router.post('/manual-sync', restrictTo('super_admin', 'admin', 'hr'), async (req
       status: 'SUCCESS',
       triggeredBy: req.user.name || req.user.loginId,
       errorMessage: agentOnline
-        ? 'Queued manual sync; agent expected to execute within ~60s.'
+        ? 'Queued manual sync; agent expected to execute within ~15s.'
         : 'Windows Sync Agent is currently offline; request will execute automatically when PC reconnects.',
     });
 
@@ -716,11 +876,12 @@ router.post('/manual-sync', restrictTo('super_admin', 'admin', 'hr'), async (req
       data: {
         deviceSerial: serial,
         manualSyncRequested: true,
+        manualSyncState: 'REQUESTED',
         forceFullResyncRequested: !!device.forceFullResyncRequested,
         agentOnline,
         message: agentOnline
-          ? 'Manual sync queued. Windows Sync Agent will run on next heartbeat (~60s).'
-          : 'Windows PC is currently offline. Manual sync remains pending and will run automatically when agent comes online.',
+          ? 'Manual sync requested. Windows Sync Agent will pick it up on the next heartbeat (~15s).'
+          : 'Windows PC is currently offline. Manual sync remains queued and will run automatically when agent comes online.',
       },
     });
   } catch (err) {
@@ -1028,7 +1189,7 @@ router.get('/shadow-attendance', restrictTo('super_admin', 'admin', 'hr'), async
 
     const enriched = shadowRows.map((row) => {
       const existing = attByEmpDate.get(`${String(row.employeeId)}|${row.date}`) || null;
-      const isSinglePunch = (row.punchCount || 0) <= 1 || row.firstPunchIst === row.lastPunchIst;
+      const isSinglePunch = !row.lastPunchIst || row.classification === 'MISSING_CHECKOUT' || row.classification === 'CHECKED_IN';
       const bioInMin = hhmmToMinutes(row.firstPunchIst);
       const bioOutMin = hhmmToMinutes(row.lastPunchIst);
       const exInMin = existing ? hhmmToMinutes(existing.checkInAt) : null;
@@ -1312,6 +1473,113 @@ router.get('/audit-logs', restrictTo('super_admin', 'admin'), async (req, res) =
     const AuditLog = getGenericModel('lenstalk_audit_logs_v1');
     const logs = await AuditLog.find({ module: 'Biometric' }).sort({ createdAt: -1 }).limit(150).lean();
     res.json({ success: true, data: logs });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+/**
+ * GET /api/biometric/policy
+ * Returns configurable attendance & sync policy defaults cleanly.
+ */
+router.get('/policy', restrictTo('super_admin', 'admin', 'hr'), async (req, res) => {
+  try {
+    const cfg = await getOrInitGlobalConfig();
+    res.json({
+      success: true,
+      data: {
+        ...normalizePolicy(cfg),
+        shadowModeOnly: cfg.shadowModeOnly !== false,
+        biometricAttendanceEnabled: cfg.biometricAttendanceEnabled === true,
+      },
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+/**
+ * PATCH /api/biometric/policy
+ * Super Admin ONLY: updates FILO & sync thresholds without touching code or reinstalling Windows Agent.
+ * Recalculates shadow daily records cleanly; never enables production attendance or disables shadowModeOnly here.
+ */
+router.patch('/policy', restrictTo('super_admin'), async (req, res) => {
+  try {
+    const body = req.body || {};
+    const cfg = await getOrInitGlobalConfig();
+
+    const fullDayMinutes = body.fullDayMinutes !== undefined ? Number(body.fullDayMinutes) : cfg.fullDayMinutes;
+    const halfDayMinutes = body.halfDayMinutes !== undefined ? Number(body.halfDayMinutes) : cfg.halfDayMinutes;
+    const minCheckoutGapMinutes = body.minCheckoutGapMinutes !== undefined ? Number(body.minCheckoutGapMinutes) : cfg.minCheckoutGapMinutes;
+    const debounceMinutes = body.debounceMinutes !== undefined ? Number(body.debounceMinutes) : cfg.debounceMinutes;
+    const syncIntervalSeconds = body.syncIntervalSeconds !== undefined ? Number(body.syncIntervalSeconds) : cfg.syncIntervalSeconds;
+    const heartbeatIntervalSeconds = body.heartbeatIntervalSeconds !== undefined ? Number(body.heartbeatIntervalSeconds) : cfg.heartbeatIntervalSeconds;
+    const dashboardRefreshSeconds = body.dashboardRefreshSeconds !== undefined ? Number(body.dashboardRefreshSeconds) : cfg.dashboardRefreshSeconds;
+    const timezone = body.timezone !== undefined ? String(body.timezone).trim() : cfg.timezone;
+
+    if (!Number.isFinite(halfDayMinutes) || halfDayMinutes < 30 || halfDayMinutes > 720) {
+      return res.status(400).json({ success: false, message: 'halfDayMinutes must be between 30 and 720 minutes.' });
+    }
+    if (!Number.isFinite(fullDayMinutes) || fullDayMinutes < halfDayMinutes || fullDayMinutes > 960) {
+      return res.status(400).json({ success: false, message: 'fullDayMinutes must be >= halfDayMinutes and <= 960 minutes.' });
+    }
+    if (!Number.isFinite(minCheckoutGapMinutes) || minCheckoutGapMinutes < 0 || minCheckoutGapMinutes > 240) {
+      return res.status(400).json({ success: false, message: 'minCheckoutGapMinutes must be between 0 and 240 minutes.' });
+    }
+    if (!Number.isFinite(debounceMinutes) || debounceMinutes < 0 || debounceMinutes > 30) {
+      return res.status(400).json({ success: false, message: 'debounceMinutes must be between 0 and 30 minutes.' });
+    }
+    if (!Number.isFinite(syncIntervalSeconds) || syncIntervalSeconds < 60 || syncIntervalSeconds > 3600) {
+      return res.status(400).json({ success: false, message: 'syncIntervalSeconds must be between 60 and 3600 seconds.' });
+    }
+    if (!Number.isFinite(heartbeatIntervalSeconds) || heartbeatIntervalSeconds < 10 || heartbeatIntervalSeconds > 120) {
+      return res.status(400).json({ success: false, message: 'heartbeatIntervalSeconds must be between 10 and 120 seconds.' });
+    }
+    if (!Number.isFinite(dashboardRefreshSeconds) || dashboardRefreshSeconds < 5 || dashboardRefreshSeconds > 300) {
+      return res.status(400).json({ success: false, message: 'dashboardRefreshSeconds must be between 5 and 300 seconds.' });
+    }
+
+    cfg.fullDayMinutes = fullDayMinutes;
+    cfg.halfDayMinutes = halfDayMinutes;
+    cfg.minCheckoutGapMinutes = minCheckoutGapMinutes;
+    cfg.debounceMinutes = debounceMinutes;
+    cfg.syncIntervalSeconds = syncIntervalSeconds;
+    cfg.heartbeatIntervalSeconds = heartbeatIntervalSeconds;
+    cfg.dashboardRefreshSeconds = dashboardRefreshSeconds;
+    cfg.timezone = timezone || 'Asia/Kolkata';
+    cfg.updatedBy = req.user._id;
+    await cfg.save();
+
+    // Sync poll & heartbeat cadence onto active devices so running Windows agents auto-adopt without reinstall
+    await BiometricDevice.updateMany(
+      { isArchived: false },
+      { $set: { pollIntervalSeconds: syncIntervalSeconds, heartbeatIntervalSeconds } }
+    );
+
+    const devices = await BiometricDevice.find({ isArchived: false }).lean();
+    let recalculatedDays = 0;
+    for (const d of devices) {
+      const recalc = await recalculateShadowAttendanceForDevice({ deviceSerial: d.deviceSerial });
+      recalculatedDays += recalc.shadowDaysUpdated || 0;
+    }
+
+    auditLog.write({
+      action: 'BIOMETRIC_POLICY_UPDATE',
+      actor: req.user.name || req.user.loginId,
+      details: `Updated policy: full=${fullDayMinutes}m, half=${halfDayMinutes}m, gap=${minCheckoutGapMinutes}m, debounce=${debounceMinutes}m, sync=${syncIntervalSeconds}s, refresh=${dashboardRefreshSeconds}s (recalculated ${recalculatedDays} shadow day(s))`,
+      module: 'Biometric',
+      ip: getClientIp(req),
+    });
+
+    res.json({
+      success: true,
+      data: {
+        ...normalizePolicy(cfg),
+        shadowModeOnly: cfg.shadowModeOnly !== false,
+        biometricAttendanceEnabled: cfg.biometricAttendanceEnabled === true,
+        recalculatedDays,
+      },
+    });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
   }
