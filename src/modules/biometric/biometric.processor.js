@@ -148,9 +148,23 @@ function calculateDailyFiloFromPunches(dayPunches, policyInput, context = {}) {
 
   const reviewReasons = [];
   let requiresHrReview = false;
+  let overnightException = false;
   let classification = 'CHECKED_IN';
   let classificationLabel = 'Checked In';
   let derivedStatus = 'present';
+
+  // Overnight / late-night punch detection (before 05:00 or >= 22:00 IST) kept under HR exception review
+  // until a dedicated shift-boundary policy is approved.
+  const hasOvernightPunch = sorted.some((p) => {
+    const parts = toIstParts(p.punchTimeUtc);
+    const hr = Number(parts.timeStr.slice(0, 2));
+    return hr < 5 || hr >= 22;
+  });
+  if (hasOvernightPunch) {
+    overnightException = true;
+    requiresHrReview = true;
+    reviewReasons.push('Overnight / late-night punch window (before 05:00 or >= 22:00 IST) — HR exception review required');
+  }
 
   if (!checkoutPunch) {
     const isToday = dateStr === todayIst;
@@ -171,11 +185,12 @@ function calculateDailyFiloFromPunches(dayPunches, policyInput, context = {}) {
     classification = 'FULL_DAY_ELIGIBLE';
     classificationLabel = 'Full Day Eligible';
     derivedStatus = 'present';
+    // Routine repeated / within-gap punches must NOT raise unnecessary HR review alerts when a valid checkout exists
   } else if (elapsedMinutes >= policy.halfDayMinutes) {
     classification = 'HALF_DAY_ELIGIBLE';
     classificationLabel = 'Half Day Eligible';
     derivedStatus = 'half_day';
-    reviewReasons.push(`Half-day eligible duration (${durationLabel}; < ${Math.floor(policy.fullDayMinutes / 60)}h full day)`);
+    // Provisional half-day duration only; routine repeated punches still do not raise alerts
   } else {
     classification = 'SHORT_DURATION';
     classificationLabel = 'Short Duration';
@@ -191,9 +206,12 @@ function calculateDailyFiloFromPunches(dayPunches, policyInput, context = {}) {
       existingAtt.source === 'hr_correction' ||
       existingAtt.source === 'manual')
   );
+  // Attendance finalization is evaluated independently of payroll payment status
+  const attendanceFinalized = !!(existingAtt && existingAtt.isFinalized === true);
 
   const approvedLeave = context.approvedLeave || null;
   const holiday = context.holiday || null;
+  const payrollSlipExists = Boolean(context.generatedPayrollSlip || context.finalizedSalarySlip);
   const finalizedSalarySlip = Boolean(context.finalizedSalarySlip);
 
   if (approvedLeave) {
@@ -202,13 +220,13 @@ function calculateDailyFiloFromPunches(dayPunches, policyInput, context = {}) {
   if (holiday) {
     reviewReasons.push(`Holiday: ${holiday.name}`);
   }
-  if (finalizedSalarySlip) {
-    reviewReasons.push('Finalized/paid salary slip exists for this month — HR review required before any payroll change');
+  if (payrollSlipExists) {
+    reviewReasons.push('Salary slip exists for this month — HR review required before altering attendance');
   }
 
   let finalizationState = 'PROVISIONAL';
   if (hasOverride) finalizationState = 'HR_PROTECTED';
-  else if (finalizedSalarySlip) finalizationState = 'FINALIZED_LOCKED';
+  else if (attendanceFinalized) finalizationState = 'FINALIZED';
   else if (requiresHrReview) finalizationState = 'HR_REVIEW_REQUIRED';
 
   return {
@@ -227,10 +245,13 @@ function calculateDailyFiloFromPunches(dayPunches, policyInput, context = {}) {
     classification,
     classificationLabel,
     requiresHrReview,
+    overnightException,
     reviewReasons,
     approvedLeaveType: approvedLeave ? String(approvedLeave.leaveType || 'leave') : '',
     holidayName: holiday ? String(holiday.name || '') : '',
     finalizationState,
+    attendanceFinalized,
+    affectsGeneratedPayroll: payrollSlipExists,
     affectsFinalizedPayroll: finalizedSalarySlip,
     derivedStatus,
     hasHrManualOverride: hasOverride,
@@ -334,7 +355,7 @@ async function processShadowMode({ deviceSerial, biometricUserIds }) {
   const affectedMonths = Array.from(new Set(affectedDates.map((d) => d.slice(0, 7))));
   const affectedMonthLabels = affectedMonths.map(monthLabelFromYYYYMM).filter(Boolean);
 
-  const [existingAtts, holidays, approvedLeaves, paidSlips] = affectedDates.length > 0
+  const [existingAtts, holidays, approvedLeaves, salarySlips] = affectedDates.length > 0
     ? await Promise.all([
         Att.find({ employeeId: { $in: affectedEmpIds }, date: { $in: affectedDates }, isArchived: { $ne: true } }).lean(),
         Holidays.find({ date: { $in: affectedDates }, isArchived: { $ne: true } }).lean(),
@@ -342,7 +363,6 @@ async function processShadowMode({ deviceSerial, biometricUserIds }) {
         Salary.find({
           employeeId: { $in: affectedEmpIds },
           month: { $in: [...affectedMonths, ...affectedMonthLabels] },
-          status: 'paid',
           isArchived: { $ne: true },
         }).lean(),
       ])
@@ -350,7 +370,10 @@ async function processShadowMode({ deviceSerial, biometricUserIds }) {
 
   const attByEmpDate = new Map(existingAtts.map((a) => [`${String(a.employeeId || '')}|${a.date}`, a]));
   const holidayByDate = new Map(holidays.map((h) => [h.date, h]));
-  const paidSlipSet = new Set(paidSlips.map((s) => `${String(s.employeeId || '')}|${String(s.month || '')}`));
+  const anySlipSet = new Set(salarySlips.map((s) => `${String(s.employeeId || '')}|${String(s.month || '')}`));
+  const paidSlipSet = new Set(
+    salarySlips.filter((s) => s.status === 'paid').map((s) => `${String(s.employeeId || '')}|${String(s.month || '')}`)
+  );
 
   let shadowDaysUpdated = 0;
 
@@ -370,7 +393,9 @@ async function processShadowMode({ deviceSerial, biometricUserIds }) {
       (l) => String(l.employeeId || '') === empStr && l.fromDate <= dayInfo.date && (l.toDate || l.fromDate) >= dayInfo.date
     ) || null;
     const ym = dayInfo.date.slice(0, 7);
-    const finalizedSalarySlip = paidSlipSet.has(`${empStr}|${ym}`) || paidSlipSet.has(`${empStr}|${monthLabelFromYYYYMM(ym)}`);
+    const ymLabel = monthLabelFromYYYYMM(ym);
+    const generatedPayrollSlip = anySlipSet.has(`${empStr}|${ym}`) || anySlipSet.has(`${empStr}|${ymLabel}`);
+    const finalizedSalarySlip = paidSlipSet.has(`${empStr}|${ym}`) || paidSlipSet.has(`${empStr}|${ymLabel}`);
 
     const filo = calculateDailyFiloFromPunches(dayPunches, policy, {
       dateStr: dayInfo.date,
@@ -378,6 +403,7 @@ async function processShadowMode({ deviceSerial, biometricUserIds }) {
       existingAtt,
       approvedLeave,
       holiday,
+      generatedPayrollSlip,
       finalizedSalarySlip,
     });
     if (!filo) continue;
@@ -406,10 +432,13 @@ async function processShadowMode({ deviceSerial, biometricUserIds }) {
           classification: filo.classification,
           classificationLabel: filo.classificationLabel,
           requiresHrReview: filo.requiresHrReview,
+          overnightException: filo.overnightException,
           reviewReasons: filo.reviewReasons,
           approvedLeaveType: filo.approvedLeaveType,
           holidayName: filo.holidayName,
           finalizationState: filo.finalizationState,
+          attendanceFinalized: filo.attendanceFinalized,
+          affectsGeneratedPayroll: filo.affectsGeneratedPayroll,
           affectsFinalizedPayroll: filo.affectsFinalizedPayroll,
           derivedStatus: filo.derivedStatus,
           existingAttendanceId: existingAtt ? existingAtt._id : null,
