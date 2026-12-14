@@ -1,5 +1,6 @@
 const {
   BiometricConfigSettings,
+  BiometricDeviceUser,
   BiometricEmployeeMapping,
   RawBiometricPunch,
   BiometricShadowDaily,
@@ -262,14 +263,54 @@ function calculateDailyFiloFromPunches(dayPunches, policyInput, context = {}) {
  * Loads policy + existing attendance/leaves/holidays/salary locks and writes biometric_shadow_daily.
  * NEVER creates, modifies, or overwrites `attendance_records`, `salary_slips`, or KPIs.
  */
+function getQuarantineReasonForPunch(deviceUser, punchTimeUtc) {
+  if (!deviceUser || deviceUser.isArchived) return null;
+  const t = new Date(punchTimeUtc).getTime();
+  if (!Number.isFinite(t)) return null;
+
+  if (deviceUser.deviceStatus === 'REMOVED_FROM_DEVICE') {
+    const cutoff = deviceUser.ownershipQuarantineAfterUtc
+      ? new Date(deviceUser.ownershipQuarantineAfterUtc).getTime()
+      : (deviceUser.removedFromDeviceAt ? new Date(deviceUser.removedFromDeviceAt).getTime() : 0);
+    if (t > cutoff) {
+      return 'Punch occurred during/after uncertain window around user removal from biometric device.';
+    }
+  }
+
+  if (deviceUser.deviceStatus === 'RE_MAPPING_REQUIRED') {
+    const cutoff = deviceUser.ownershipQuarantineAfterUtc
+      ? new Date(deviceUser.ownershipQuarantineAfterUtc).getTime()
+      : 0;
+    if (t > cutoff) {
+      return 'Enrollment ID was previously deleted and re-enrolled — fresh HR identity mapping required.';
+    }
+  }
+
+  if (deviceUser.identityReviewRequired === true) {
+    const cutoff = deviceUser.ownershipQuarantineAfterUtc
+      ? new Date(deviceUser.ownershipQuarantineAfterUtc).getTime()
+      : (deviceUser.lastNameChangeAt ? new Date(deviceUser.lastNameChangeAt).getTime() : 0);
+    if (t >= cutoff) {
+      return deviceUser.identityReviewReason || 'Significant device-side name/identity change pending HR verification.';
+    }
+  }
+
+  return null;
+}
+
 async function processShadowMode({ deviceSerial, biometricUserIds }) {
   const uniqueIds = Array.from(new Set((biometricUserIds || []).map((n) => Number(n)).filter(Number.isFinite)));
   if (uniqueIds.length === 0) {
-    return { mappedPunchesUpdated: 0, unmappedPunchesCount: 0, shadowDaysUpdated: 0 };
+    return { mappedPunchesUpdated: 0, unmappedPunchesCount: 0, quarantinedPunchesCount: 0, shadowDaysUpdated: 0 };
   }
 
-  const [rawCfg, mappings, candidatePunches] = await Promise.all([
+  const [rawCfg, deviceUsers, mappings, candidatePunches] = await Promise.all([
     BiometricConfigSettings.findOne({ key: 'global' }).lean(),
+    BiometricDeviceUser.find({
+      deviceSerial,
+      biometricUserId: { $in: uniqueIds },
+      isArchived: false,
+    }).lean(),
     BiometricEmployeeMapping.find({
       deviceSerial,
       biometricUserId: { $in: uniqueIds },
@@ -278,12 +319,13 @@ async function processShadowMode({ deviceSerial, biometricUserIds }) {
     RawBiometricPunch.find({
       deviceSerial,
       biometricUserId: { $in: uniqueIds },
-      processingStatus: { $in: ['UNMAPPED', 'SHADOW_READY'] },
+      processingStatus: { $in: ['UNMAPPED', 'SHADOW_READY', 'QUARANTINED_OWNERSHIP'] },
     }).sort({ punchTimeUtc: 1 }),
   ]);
 
   const policy = normalizePolicy(rawCfg);
 
+  const deviceUserByBioId = new Map(deviceUsers.map((du) => [du.biometricUserId, du]));
   const mappingsByBioId = new Map();
   for (const m of mappings) {
     if (!mappingsByBioId.has(m.biometricUserId)) {
@@ -295,16 +337,86 @@ async function processShadowMode({ deviceSerial, biometricUserIds }) {
   const affectedDayKeys = new Map();
   const punchStatusOps = [];
   let unmappedPunchesCount = 0;
+  let quarantinedPunchesCount = 0;
 
   for (const p of candidatePunches) {
+    const du = deviceUserByBioId.get(p.biometricUserId) || null;
+    const quarantineReason = getQuarantineReasonForPunch(du, p.punchTimeUtc);
+
+    if (quarantineReason) {
+      quarantinedPunchesCount++;
+      if (p.mappedEmployeeId && p.punchDateIst) {
+        const prevKey = `${p.mappedEmployeeId.toString()}|${p.punchDateIst}`;
+        if (!affectedDayKeys.has(prevKey)) {
+          affectedDayKeys.set(prevKey, {
+            employeeId: p.mappedEmployeeId,
+            employeeCode: '',
+            employeeName: '',
+            date: p.punchDateIst,
+            biometricUserId: p.biometricUserId,
+          });
+        }
+      }
+      if (
+        p.processingStatus !== 'QUARANTINED_OWNERSHIP' ||
+        p.mappedEmployeeId !== null ||
+        p.ownershipVerified !== false ||
+        p.quarantineReason !== quarantineReason
+      ) {
+        punchStatusOps.push({
+          updateOne: {
+            filter: { _id: p._id },
+            update: {
+              $set: {
+                processingStatus: 'QUARANTINED_OWNERSHIP',
+                mappedEmployeeId: null,
+                shadowDayId: null,
+                ownershipVerified: false,
+                quarantineReason: quarantineReason.slice(0, 300),
+                processedAt: new Date(),
+                processingNote: 'Quarantined pending verified employee identity',
+              },
+            },
+          },
+        });
+      }
+      continue;
+    }
+
     const mapping = findMappingForPunch(mappingsByBioId.get(p.biometricUserId), p.punchTimeUtc);
     if (!mapping) {
+      if (p.mappedEmployeeId && p.punchDateIst) {
+        const prevKey = `${p.mappedEmployeeId.toString()}|${p.punchDateIst}`;
+        if (!affectedDayKeys.has(prevKey)) {
+          affectedDayKeys.set(prevKey, {
+            employeeId: p.mappedEmployeeId,
+            employeeCode: '',
+            employeeName: '',
+            date: p.punchDateIst,
+            biometricUserId: p.biometricUserId,
+          });
+        }
+      }
+      // Preserve explicit ownership quarantine for pre-effectiveFrom ambiguous gap punches
+      if (p.processingStatus === 'QUARANTINED_OWNERSHIP') {
+        quarantinedPunchesCount++;
+        continue;
+      }
       unmappedPunchesCount++;
       if (p.processingStatus !== 'UNMAPPED' || p.mappedEmployeeId) {
         punchStatusOps.push({
           updateOne: {
             filter: { _id: p._id },
-            update: { $set: { processingStatus: 'UNMAPPED', mappedEmployeeId: null, processedAt: new Date() } },
+            update: {
+              $set: {
+                processingStatus: 'UNMAPPED',
+                mappedEmployeeId: null,
+                shadowDayId: null,
+                ownershipVerified: true,
+                quarantineReason: '',
+                processedAt: new Date(),
+              },
+            },
           },
         });
       }
@@ -312,7 +424,13 @@ async function processShadowMode({ deviceSerial, biometricUserIds }) {
     }
 
     const empIdStr = mapping.employeeId.toString();
-    if (p.processingStatus !== 'SHADOW_READY' || !p.mappedEmployeeId || p.mappedEmployeeId.toString() !== empIdStr) {
+    if (
+      p.processingStatus !== 'SHADOW_READY' ||
+      !p.mappedEmployeeId ||
+      p.mappedEmployeeId.toString() !== empIdStr ||
+      p.ownershipVerified === false ||
+      p.quarantineReason
+    ) {
       punchStatusOps.push({
         updateOne: {
           filter: { _id: p._id },
@@ -320,6 +438,8 @@ async function processShadowMode({ deviceSerial, biometricUserIds }) {
             $set: {
               processingStatus: 'SHADOW_READY',
               mappedEmployeeId: mapping.employeeId,
+              ownershipVerified: true,
+              quarantineReason: '',
               processedAt: new Date(),
               processingNote: 'Shadow mode synthesized only',
             },
@@ -382,9 +502,17 @@ async function processShadowMode({ deviceSerial, biometricUserIds }) {
       deviceSerial,
       mappedEmployeeId: dayInfo.employeeId,
       punchDateIst: dayInfo.date,
+      processingStatus: { $ne: 'QUARANTINED_OWNERSHIP' },
     }).sort({ punchTimeUtc: 1 });
 
-    if (dayPunches.length === 0) continue;
+    if (dayPunches.length === 0) {
+      await BiometricShadowDaily.deleteOne({
+        employeeId: dayInfo.employeeId,
+        date: dayInfo.date,
+        deviceSerial,
+      });
+      continue;
+    }
 
     const empStr = dayInfo.employeeId.toString();
     const existingAtt = attByEmpDate.get(`${empStr}|${dayInfo.date}`) || null;
@@ -458,6 +586,7 @@ async function processShadowMode({ deviceSerial, biometricUserIds }) {
   return {
     mappedPunchesUpdated: punchStatusOps.length,
     unmappedPunchesCount,
+    quarantinedPunchesCount,
     shadowDaysUpdated,
   };
 }
@@ -507,8 +636,13 @@ async function buildHistoricalImportPreview({ deviceSerial, startDate, endDate }
   const dayBuckets = new Map();
   let mappedPunchesCount = 0;
   let unmappedPunchesCount = 0;
+  let quarantinedPunchesCount = 0;
 
   for (const p of allPunches) {
+    if (p.processingStatus === 'QUARANTINED_OWNERSHIP') {
+      quarantinedPunchesCount++;
+      continue;
+    }
     const mapping = findMappingForPunch(mappingsByBioId.get(p.biometricUserId), p.punchTimeUtc);
     if (!mapping) {
       unmappedPunchesCount++;
@@ -596,6 +730,7 @@ async function buildHistoricalImportPreview({ deviceSerial, startDate, endDate }
       totalRawPunches: allPunches.length,
       mappedPunchesCount,
       unmappedPunchesCount,
+      quarantinedPunchesCount,
       unmappedBiometricUserIds: Array.from(unmappedUserSet).sort((a, b) => a - b),
       totalCandidateDays: dayBuckets.size,
       readyToCreateDays,
@@ -612,6 +747,7 @@ module.exports = {
   normalizePolicy,
   toIstParts,
   findMappingForPunch,
+  getQuarantineReasonForPunch,
   calculateDailyFiloFromPunches,
   processShadowMode,
   recalculateShadowAttendanceForDevice,

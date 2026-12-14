@@ -25,6 +25,7 @@ const {
   DEFAULT_ATTENDANCE_POLICY,
   normalizePolicy,
   toIstParts,
+  getQuarantineReasonForPunch,
   processShadowMode,
   recalculateShadowAttendanceForDevice,
   buildHistoricalImportPreview,
@@ -73,6 +74,115 @@ async function withDeviceActivationLock(serial, fn) {
   } finally {
     release();
   }
+}
+
+const deviceSyncLocks = new Map();
+async function withDeviceSyncLock(serial, fn) {
+  const key = String(serial || 'default').trim();
+  const prev = deviceSyncLocks.get(key) || Promise.resolve();
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  deviceSyncLocks.set(key, prev.then(() => gate, () => gate));
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+  }
+}
+
+function levenshteinDistance(a, b) {
+  const m = a.length;
+  const n = b.length;
+  const dp = Array.from({ length: m + 1 }, () => new Array(n + 1).fill(0));
+  for (let i = 0; i <= m; i++) dp[i][0] = i;
+  for (let j = 0; j <= n; j++) dp[0][j] = j;
+  for (let i = 1; i <= m; i++) {
+    for (let j = 1; j <= n; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      dp[i][j] = Math.min(dp[i - 1][j] + 1, dp[i][j - 1] + 1, dp[i - 1][j - 1] + cost);
+    }
+  }
+  return dp[m][n];
+}
+
+function normalizeDeviceName(name) {
+  return String(name || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function isSignificantNameChange(prevName, nextName) {
+  const a = normalizeDeviceName(prevName);
+  const b = normalizeDeviceName(nextName);
+  if (!a || !b || a === b) return false;
+  if ((a.length >= 3 && b.includes(a)) || (b.length >= 3 && a.includes(b))) return false;
+  const tokensA = a.split(' ').filter((t) => t.length >= 2);
+  const tokensB = new Set(b.split(' ').filter((t) => t.length >= 2));
+  for (const t of tokensA) {
+    if (tokensB.has(t)) return false;
+  }
+  const dist = levenshteinDistance(a, b);
+  const maxLen = Math.max(a.length, b.length);
+  if (maxLen <= 4) return dist > 1;
+  return (dist / maxLen) > 0.45;
+}
+
+async function reconcileRemovedDeviceUsers({
+  deviceSerial,
+  missingUsers,
+  snapshotTime,
+  uncertainWindowStart,
+  actorName,
+  actorId,
+  reason = 'Employee deleted from biometric device (verified complete directory sync)',
+}) {
+  const removedBioIds = [];
+  let mappingsClosed = 0;
+  for (const mu of missingUsers) {
+    const bioId = mu.biometricUserId;
+    removedBioIds.push(bioId);
+    await BiometricDeviceUser.updateOne(
+      { _id: mu._id },
+      {
+        $set: {
+          deviceStatus: 'REMOVED_FROM_DEVICE',
+          removedFromDeviceAt: snapshotTime,
+          lastCompleteSyncAt: snapshotTime,
+          identityReviewRequired: false,
+          identityReviewReason: '',
+          ownershipQuarantineAfterUtc: uncertainWindowStart,
+        },
+      }
+    );
+
+    const activeMappings = await BiometricEmployeeMapping.find({
+      deviceSerial,
+      biometricUserId: bioId,
+      isActive: true,
+      isArchived: false,
+    });
+    for (const m of activeMappings) {
+      m.isActive = false;
+      m.effectiveTo = snapshotTime;
+      m.updatedBy = actorId || null;
+      m.unmappedReason = reason;
+      await m.save();
+      mappingsClosed++;
+
+      auditLog.write({
+        action: 'BIOMETRIC_USER_AUTO_UNMAP_REMOVED',
+        actor: actorName || 'Windows Sync Agent',
+        details: `Auto-closed mapping (${deviceSerial}, Enroll ID ${bioId}) for [${m.employeeCode || ''}] ${m.employeeName} after verified deletion from biometric device.`,
+        module: 'Biometric',
+        ip: '',
+      });
+    }
+  }
+  return { removedBioIds, mappingsClosed };
 }
 
 function friendlySyncMessage(run) {
@@ -271,6 +381,7 @@ router.post('/agents/heartbeat', authenticateBiometricAgent, async (req, res) =>
     }
 
     const cfg = await getOrInitGlobalConfig();
+    const pollSeconds = device ? device.pollIntervalSeconds : (cfg.syncIntervalSeconds || 300);
     return res.json({
       success: true,
       data: {
@@ -279,8 +390,9 @@ router.post('/agents/heartbeat', authenticateBiometricAgent, async (req, res) =>
         forceFullResyncRequested: !!(device && device.forceFullResyncRequested),
         deviceIp: device ? device.deviceIp : '',
         devicePort: device ? device.devicePort : 5005,
-        pollIntervalSeconds: device ? device.pollIntervalSeconds : (cfg.syncIntervalSeconds || 300),
+        pollIntervalSeconds: pollSeconds,
         heartbeatIntervalSeconds: device ? (device.heartbeatIntervalSeconds || cfg.heartbeatIntervalSeconds || 15) : (cfg.heartbeatIntervalSeconds || 15),
+        userSyncIntervalMinutes: Math.max(5, Math.round(pollSeconds / 60)),
       },
     });
   } catch (err) {
@@ -306,9 +418,9 @@ router.post('/agents/ingest-punches', authenticateBiometricAgent, async (req, re
 
     const batchId = 'batch_' + crypto.randomBytes(6).toString('hex');
     const deviceSerial = agent.deviceSerial;
-    const ops = [];
     const seenBioUserIds = new Set();
     const latestPunchByBioId = new Map();
+    const parsedPunches = [];
 
     for (const p of punches) {
       const bioId = Number(p.biometricUserId);
@@ -340,120 +452,160 @@ router.post('/agents/ingest-punches', authenticateBiometricAgent, async (req, re
         latestPunchByBioId.set(bioId, utcDate);
       }
 
-      ops.push({
-        updateOne: {
-          filter: { deviceSerial, punchHash: providedHash },
-          update: {
-            $setOnInsert: {
-              deviceSerial,
-              biometricUserId: bioId,
-              punchTimeUtc: utcDate,
-              punchTimeLocal: localStr,
-              punchDateIst: ist.dateStr,
-              verifyMode: vMode,
-              verifyModeLabel: String(p.verifyModeLabel || ''),
-              inOutMode: ioMode,
-              inOutModeLabel: String(p.inOutModeLabel || ''),
-              punchHash: providedHash,
-              receivedFromAgentId: agent.agentId,
-              ingestBatchId: batchId,
-              receivedAt: new Date(),
-              processingStatus: 'UNMAPPED',
-              mappedEmployeeId: null,
-              attendanceRecordId: null,
-              shadowDayId: null,
-              processedAt: null,
-              processingNote: '',
-            },
-          },
-          upsert: true,
-        },
+      parsedPunches.push({
+        bioId,
+        utcDate,
+        ist,
+        localStr,
+        vMode,
+        verifyModeLabel: String(p.verifyModeLabel || ''),
+        ioMode,
+        inOutModeLabel: String(p.inOutModeLabel || ''),
+        providedHash,
       });
     }
 
-    let acceptedCount = 0;
-    let duplicateCount = 0;
-    if (ops.length > 0) {
-      const bulkRes = await RawBiometricPunch.bulkWrite(ops, { ordered: false, writeConcern: { w: 'majority' } });
-      acceptedCount = bulkRes.upsertedCount || 0;
-      duplicateCount = Math.max(0, ops.length - acceptedCount);
-    }
+    const resultPayload = await withDeviceSyncLock(deviceSerial, async () => {
+      const existingDeviceUsers = seenBioUserIds.size > 0
+        ? await BiometricDeviceUser.find({
+            deviceSerial,
+            biometricUserId: { $in: Array.from(seenBioUserIds) },
+            isArchived: false,
+          }).lean()
+        : [];
+      const devUserByBioId = new Map(existingDeviceUsers.map((du) => [du.biometricUserId, du]));
 
-    // Update lastPunchAt on device directory users (non-biometric)
-    for (const [bioId, lastDt] of latestPunchByBioId.entries()) {
-      await BiometricDeviceUser.updateOne(
-        { deviceSerial, biometricUserId: bioId },
-        {
-          $setOnInsert: { deviceSerial, biometricUserId: bioId, registeredName: '', enabled: true, privilege: 0, isArchived: false },
-          $max: { lastPunchAt: lastDt },
-        },
-        { upsert: true }
-      );
-    }
+      const ops = parsedPunches.map((pp) => {
+        const du = devUserByBioId.get(pp.bioId) || null;
+        const qReason = getQuarantineReasonForPunch(du, pp.utcDate);
+        return {
+          updateOne: {
+            filter: { deviceSerial, punchHash: pp.providedHash },
+            update: {
+              $setOnInsert: {
+                deviceSerial,
+                biometricUserId: pp.bioId,
+                punchTimeUtc: pp.utcDate,
+                punchTimeLocal: pp.localStr,
+                punchDateIst: pp.ist.dateStr,
+                verifyMode: pp.vMode,
+                verifyModeLabel: pp.verifyModeLabel,
+                inOutMode: pp.ioMode,
+                inOutModeLabel: pp.inOutModeLabel,
+                punchHash: pp.providedHash,
+                receivedFromAgentId: agent.agentId,
+                ingestBatchId: batchId,
+                receivedAt: new Date(),
+                processingStatus: qReason ? 'QUARANTINED_OWNERSHIP' : 'UNMAPPED',
+                ownershipVerified: !qReason,
+                quarantineReason: qReason ? qReason.slice(0, 300) : '',
+                mappedEmployeeId: null,
+                attendanceRecordId: null,
+                shadowDayId: null,
+                processedAt: qReason ? new Date() : null,
+                processingNote: qReason ? 'Quarantined pending verified employee identity' : '',
+              },
+            },
+            upsert: true,
+          },
+        };
+      });
 
-    const completedAt = new Date();
-    const durationMs = Math.max(0, completedAt.getTime() - startedAt.getTime());
+      let acceptedCount = 0;
+      let duplicateCount = 0;
+      if (ops.length > 0) {
+        const bulkRes = await RawBiometricPunch.bulkWrite(ops, { ordered: false, writeConcern: { w: 'majority' } });
+        acceptedCount = bulkRes.upsertedCount || 0;
+        duplicateCount = Math.max(0, ops.length - acceptedCount);
+      }
 
-    // Update device & agent status safely after durable punch write
-    const deviceUpdate = {
-      lastSuccessfulSyncAt: completedAt,
-      manualSyncRequested: false,
-      forceFullResyncRequested: false,
-      manualSyncState: 'COMPLETED',
-      manualSyncMessage: `Synced ${acceptedCount} new (${duplicateCount} duplicate skipped)`,
-      manualSyncCompletedAt: completedAt,
-      lastSyncDurationMs: durationMs,
-    };
-    if (telemetry && typeof telemetry === 'object') {
-      deviceUpdate.lastTelemetry = {
-        reportedSerial: String(telemetry.reportedSerial || ''),
-        productName: String(telemetry.productName || ''),
-        productCode: String(telemetry.productCode || ''),
-        deviceClockLocal: String(telemetry.deviceClockLocal || ''),
-        enrolledUsersCount: Number(telemetry.enrolledUsersCount) || 0,
-        storedAttendanceLogs: Number(telemetry.storedAttendanceLogs) || 0,
-        capacityEstimate: Number(telemetry.capacityEstimate) || 100000,
-        capacityUsedPercent: Number(telemetry.capacityUsedPercent) || 0,
-        deviceWarningThreshold: Number(telemetry.deviceWarningThreshold) || 0,
-        capacityWarning: Boolean(telemetry.capacityWarning),
-        updatedAt: new Date(),
+      // Update lastPunchAt on device directory users (non-biometric)
+      for (const [bioId, lastDt] of latestPunchByBioId.entries()) {
+        await BiometricDeviceUser.updateOne(
+          { deviceSerial, biometricUserId: bioId },
+          {
+            $setOnInsert: {
+              deviceSerial,
+              biometricUserId: bioId,
+              registeredName: '',
+              enabled: true,
+              privilege: 0,
+              deviceStatus: 'ACTIVE',
+              identityReviewRequired: false,
+              isArchived: false,
+            },
+            $max: { lastPunchAt: lastDt },
+          },
+          { upsert: true }
+        );
+      }
+
+      const completedAt = new Date();
+      const durationMs = Math.max(0, completedAt.getTime() - startedAt.getTime());
+
+      // Update device & agent status safely after durable punch write
+      const deviceUpdate = {
+        lastSuccessfulSyncAt: completedAt,
+        manualSyncRequested: false,
+        forceFullResyncRequested: false,
+        manualSyncState: 'COMPLETED',
+        manualSyncMessage: `Synced ${acceptedCount} new (${duplicateCount} duplicate skipped)`,
+        manualSyncCompletedAt: completedAt,
+        lastSyncDurationMs: durationMs,
       };
-    }
-    await BiometricDevice.updateOne({ deviceSerial, isArchived: false }, { $set: deviceUpdate });
+      if (telemetry && typeof telemetry === 'object') {
+        deviceUpdate.lastTelemetry = {
+          reportedSerial: String(telemetry.reportedSerial || ''),
+          productName: String(telemetry.productName || ''),
+          productCode: String(telemetry.productCode || ''),
+          deviceClockLocal: String(telemetry.deviceClockLocal || ''),
+          enrolledUsersCount: Number(telemetry.enrolledUsersCount) || 0,
+          storedAttendanceLogs: Number(telemetry.storedAttendanceLogs) || 0,
+          capacityEstimate: Number(telemetry.capacityEstimate) || 100000,
+          capacityUsedPercent: Number(telemetry.capacityUsedPercent) || 0,
+          deviceWarningThreshold: Number(telemetry.deviceWarningThreshold) || 0,
+          capacityWarning: Boolean(telemetry.capacityWarning),
+          updatedAt: new Date(),
+        };
+      }
+      await BiometricDevice.updateOne({ deviceSerial, isArchived: false }, { $set: deviceUpdate });
 
-    agent.lastSyncAt = new Date();
-    agent.lastHeartbeatAt = new Date();
-    agent.lastSyncError = '';
-    await agent.save();
+      agent.lastSyncAt = new Date();
+      agent.lastHeartbeatAt = new Date();
+      agent.lastSyncError = '';
+      await agent.save();
 
-    // Execute shadow-mode synthesis only (never alters attendance_records)
-    const cfg = await getOrInitGlobalConfig();
-    if (cfg.shadowModeOnly && seenBioUserIds.size > 0) {
-      await processShadowMode({ deviceSerial, biometricUserIds: Array.from(seenBioUserIds) });
-    }
+      // Execute shadow-mode synthesis & quarantine reconciliation (never alters attendance_records)
+      const cfg = await getOrInitGlobalConfig();
+      if (cfg.shadowModeOnly && seenBioUserIds.size > 0) {
+        await processShadowMode({ deviceSerial, biometricUserIds: Array.from(seenBioUserIds) });
+      }
 
-    await BiometricSyncRun.create({
-      deviceSerial,
-      agentId: agent.agentId,
-      runType: isFullResync ? 'FULL_RESYNC' : 'SCHEDULED_INGEST',
-      acceptedCount,
-      duplicateCount,
-      totalReceived: punches.length,
-      durationMs,
-      status: 'SUCCESS',
-      triggeredBy: agent.agentLabel || agent.agentId,
-      startedAt,
-      completedAt,
-    });
+      await BiometricSyncRun.create({
+        deviceSerial,
+        agentId: agent.agentId,
+        runType: isFullResync ? 'FULL_RESYNC' : 'SCHEDULED_INGEST',
+        acceptedCount,
+        duplicateCount,
+        totalReceived: punches.length,
+        durationMs,
+        status: 'SUCCESS',
+        triggeredBy: agent.agentLabel || agent.agentId,
+        startedAt,
+        completedAt,
+      });
 
-    return res.json({
-      success: true,
-      data: {
+      return {
         batchId,
         acceptedCount,
         duplicateCount,
         totalReceived: punches.length,
-      },
+      };
+    });
+
+    return res.json({
+      success: true,
+      data: resultPayload,
     });
   } catch (err) {
     await BiometricSyncRun.create({
@@ -471,20 +623,32 @@ router.post('/agents/ingest-punches', authenticateBiometricAgent, async (req, re
 
 /**
  * POST /api/biometric/agents/sync-users
- * Syncs non-biometric directory entries (enroll ID + name + privilege + enabled).
- * Explicitly rejects fingerprint/face templates if any unexpected field appears.
+ * Syncs non-biometric directory entries (enroll ID + name + privilege + enabled),
+ * with safe completeness verification, stale-snapshot guard, deletion detection,
+ * Enrollment ID reuse protection, bulk-removal hold, and legacy-agent compatibility.
  */
 router.post('/agents/sync-users', authenticateBiometricAgent, async (req, res) => {
+  const startedAt = new Date();
+  const agent = req.biometricAgent;
+  const deviceSerial = agent.deviceSerial;
   try {
-    const agent = req.biometricAgent;
-    const { users } = req.body || {};
+    const {
+      users,
+      isCompleteDirectory,
+      expectedUsersCount,
+      sdkReadCode,
+      directoryStatusMessage = '',
+      snapshotTimestampUtc,
+      confirmBulkRemoval = false,
+    } = req.body || {};
     if (!Array.isArray(users)) {
       return res.status(400).json({ success: false, message: 'users must be an array.' });
     }
 
     const forbiddenKeys = ['template', 'fingerprint', 'fpData', 'faceData', 'biometricTemplate'];
-    const ops = [];
+    const uniqueUsersMap = new Map();
     for (const u of users) {
+      if (!u || typeof u !== 'object') continue;
       for (const fk of forbiddenKeys) {
         if (Object.prototype.hasOwnProperty.call(u, fk)) {
           return res.status(400).json({ success: false, message: `Forbidden biometric template field rejected: ${fk}` });
@@ -492,41 +656,351 @@ router.post('/agents/sync-users', authenticateBiometricAgent, async (req, res) =
       }
       const bioId = Number(u.biometricUserId);
       if (!Number.isInteger(bioId) || bioId <= 0) continue;
+      if (!uniqueUsersMap.has(bioId)) {
+        uniqueUsersMap.set(bioId, {
+          biometricUserId: bioId,
+          registeredName: String(u.registeredName || '').trim().slice(0, 120),
+          privilege: Number(u.privilege) || 0,
+          enabled: u.enabled !== false,
+        });
+      }
+    }
 
-      ops.push({
-        updateOne: {
-          filter: { deviceSerial: agent.deviceSerial, biometricUserId: bioId },
-          update: {
-            $set: {
-              deviceSerial: agent.deviceSerial,
-              biometricUserId: bioId,
-              registeredName: String(u.registeredName || '').trim().slice(0, 120),
-              privilege: Number(u.privilege) || 0,
-              enabled: u.enabled !== false,
-              lastSeenOnDeviceAt: new Date(),
-              isArchived: false,
+    const payloadSummary = await withDeviceSyncLock(deviceSerial, async () => {
+      const now = new Date();
+      const device = await BiometricDevice.findOne({ deviceSerial, isArchived: false });
+      const isLegacyPayload = (isCompleteDirectory === undefined);
+
+      let snapshotTime = snapshotTimestampUtc ? new Date(snapshotTimestampUtc) : now;
+      if (Number.isNaN(snapshotTime.getTime()) || snapshotTime.getTime() > now.getTime() + 5 * 60 * 1000) {
+        snapshotTime = now;
+      }
+
+      // Stale / out-of-order directory snapshot guard (never overwrite newer lifecycle states)
+      if (!isLegacyPayload && device && device.lastCompleteUserSyncAt && snapshotTime.getTime() < new Date(device.lastCompleteUserSyncAt).getTime()) {
+        auditLog.write({
+          action: 'BIOMETRIC_STALE_USER_SYNC_IGNORED',
+          actor: agent.agentLabel || agent.agentId,
+          details: `Ignored stale directory snapshot (${snapshotTime.toISOString()}) older than last complete sync (${new Date(device.lastCompleteUserSyncAt).toISOString()}) on ${deviceSerial}.`,
+          module: 'Biometric',
+          ip: getClientIp(req),
+        });
+        return {
+          syncedUsersCount: 0,
+          skippedStaleSnapshot: true,
+          reconciliationApplied: false,
+        };
+      }
+
+      const existingUsers = await BiometricDeviceUser.find({ deviceSerial, isArchived: false });
+      const existingByBioId = new Map(existingUsers.map((du) => [du.biometricUserId, du]));
+      const activeMappings = await BiometricEmployeeMapping.find({ deviceSerial, isActive: true, isArchived: false }).lean();
+      const mappedBioIdSet = new Set(activeMappings.map((m) => m.biometricUserId));
+      const prevCompleteSyncAt = device && device.lastCompleteUserSyncAt ? new Date(device.lastCompleteUserSyncAt) : null;
+
+      const affectedBioIds = new Set();
+      let newUsersCount = 0;
+      let updatedNamesCount = 0;
+      let reEnrolledCount = 0;
+      let nameReviewFlaggedCount = 0;
+
+      // Upsert present users safely, catching RE-ENROLLMENT and SIGNIFICANT NAME CHANGE
+      for (const u of uniqueUsersMap.values()) {
+        const existing = existingByBioId.get(u.biometricUserId);
+        if (!existing) {
+          newUsersCount++;
+          await BiometricDeviceUser.updateOne(
+            { deviceSerial, biometricUserId: u.biometricUserId },
+            {
+              $set: {
+                deviceSerial,
+                biometricUserId: u.biometricUserId,
+                registeredName: u.registeredName,
+                privilege: u.privilege,
+                enabled: u.enabled,
+                deviceStatus: 'ACTIVE',
+                removedFromDeviceAt: null,
+                identityReviewRequired: false,
+                identityReviewReason: '',
+                lastSeenOnDeviceAt: now,
+                ...(isLegacyPayload ? {} : { lastCompleteSyncAt: snapshotTime }),
+                isArchived: false,
+              },
             },
-          },
-          upsert: true,
-        },
+            { upsert: true }
+          );
+          continue;
+        }
+
+        const prevName = existing.registeredName || '';
+        const nameChangedText = prevName !== u.registeredName;
+        const significantNameChange = isSignificantNameChange(prevName, u.registeredName);
+        if (nameChangedText) updatedNamesCount++;
+
+        if (existing.deviceStatus === 'REMOVED_FROM_DEVICE') {
+          // Previously deleted Enrollment ID reappeared -> require fresh HR verification & mapping!
+          reEnrolledCount++;
+          affectedBioIds.add(u.biometricUserId);
+          const reasonMsg = `Previously removed Enrollment ID ${u.biometricUserId} (${prevName || 'Unnamed'}) re-enrolled on machine as "${u.registeredName || 'Unnamed'}". Fresh HR mapping required.`;
+          const quarantineStart = existing.ownershipQuarantineAfterUtc || prevCompleteSyncAt || existing.removedFromDeviceAt || snapshotTime;
+
+          await BiometricDeviceUser.updateOne(
+            { _id: existing._id },
+            {
+              $set: {
+                registeredName: u.registeredName,
+                previousRegisteredName: prevName,
+                lastNameChangeAt: nameChangedText ? snapshotTime : existing.lastNameChangeAt,
+                privilege: u.privilege,
+                enabled: u.enabled,
+                deviceStatus: 'RE_MAPPING_REQUIRED',
+                reEnrolledAt: snapshotTime,
+                removedFromDeviceAt: null,
+                identityReviewRequired: true,
+                identityReviewReason: reasonMsg,
+                ownershipQuarantineAfterUtc: quarantineStart,
+                lastSeenOnDeviceAt: now,
+                ...(isLegacyPayload ? {} : { lastCompleteSyncAt: snapshotTime }),
+                isArchived: false,
+              },
+            }
+          );
+
+          // Ensure no active mapping survives re-enrollment (never auto-restore)
+          const leftover = await BiometricEmployeeMapping.find({
+            deviceSerial,
+            biometricUserId: u.biometricUserId,
+            isActive: true,
+            isArchived: false,
+          });
+          for (const lm of leftover) {
+            lm.isActive = false;
+            lm.effectiveTo = snapshotTime;
+            lm.unmappedReason = 'Auto-closed upon Enrollment ID reappearance (re-mapping required)';
+            await lm.save();
+          }
+
+          auditLog.write({
+            action: 'BIOMETRIC_USER_REENROLLED',
+            actor: agent.agentLabel || agent.agentId,
+            details: reasonMsg,
+            module: 'Biometric',
+            ip: getClientIp(req),
+          });
+          continue;
+        }
+
+        // Existing ACTIVE or RE_MAPPING_REQUIRED user
+        const setFields = {
+          registeredName: u.registeredName,
+          privilege: u.privilege,
+          enabled: u.enabled,
+          lastSeenOnDeviceAt: now,
+          ...(isLegacyPayload ? {} : { lastCompleteSyncAt: snapshotTime }),
+          isArchived: false,
+        };
+
+        if (significantNameChange && (mappedBioIdSet.has(u.biometricUserId) || existing.deviceStatus === 'RE_MAPPING_REQUIRED' || prevName)) {
+          nameReviewFlaggedCount++;
+          affectedBioIds.add(u.biometricUserId);
+          setFields.previousRegisteredName = prevName;
+          setFields.lastNameChangeAt = snapshotTime;
+          setFields.identityReviewRequired = true;
+          setFields.identityReviewReason = `Device name changed significantly from "${prevName}" to "${u.registeredName}". Confirm identity or re-map employee.`;
+          setFields.ownershipQuarantineAfterUtc = existing.ownershipQuarantineAfterUtc || prevCompleteSyncAt || snapshotTime;
+
+          auditLog.write({
+            action: 'BIOMETRIC_USER_NAME_CONFLICT',
+            actor: agent.agentLabel || agent.agentId,
+            details: `Enroll ID ${u.biometricUserId} on ${deviceSerial}: device name changed "${prevName}" -> "${u.registeredName}". Identity review required.`,
+            module: 'Biometric',
+            ip: getClientIp(req),
+          });
+        }
+
+        await BiometricDeviceUser.updateOne({ _id: existing._id }, { $set: setFields });
+      }
+
+      // Backward compatibility: older agents without completeness metadata NEVER trigger removals
+      if (isLegacyPayload) {
+        if (device) {
+          device.lastUserSyncAt = now;
+          device.lastUserSyncStatus = 'SUCCESS';
+          device.lastUserSyncMessage = `Legacy additive sync (${uniqueUsersMap.size} users; removals require agent v1.3.0+)`;
+          await device.save();
+        }
+        if (affectedBioIds.size > 0) {
+          await processShadowMode({ deviceSerial, biometricUserIds: Array.from(affectedBioIds) });
+        }
+        await BiometricSyncRun.create({
+          deviceSerial,
+          agentId: agent.agentId,
+          runType: 'USER_SYNC',
+          totalReceived: uniqueUsersMap.size,
+          acceptedCount: uniqueUsersMap.size,
+          status: 'SUCCESS',
+          errorMessage: 'Legacy agent additive directory sync (no removal check)',
+          triggeredBy: agent.agentLabel || agent.agentId,
+          startedAt,
+          completedAt: now,
+        });
+        return {
+          syncedUsersCount: uniqueUsersMap.size,
+          reconciliationApplied: false,
+          legacyAdditiveOnly: true,
+          newUsersCount,
+          updatedNamesCount,
+          reEnrolledCount,
+        };
+      }
+
+      // Modern completeness validation before allowing any removal/deactivation
+      const expCountNum = Number(expectedUsersCount);
+      const expectedValid = Number.isInteger(expCountNum) && expCountNum >= 0;
+      const sdkReadCodeNum = sdkReadCode !== undefined && sdkReadCode !== null ? Number(sdkReadCode) : null;
+      const sdkCodeOk = (sdkReadCodeNum === null) || (sdkReadCodeNum === -7) || (sdkReadCodeNum === -8);
+      const countMatches = expectedValid && uniqueUsersMap.size === expCountNum;
+      const verifiedComplete = (isCompleteDirectory === true) && expectedValid && sdkCodeOk && countMatches;
+
+      if (!verifiedComplete) {
+        const skipMsg = directoryStatusMessage || `Incomplete directory snapshot (isComplete=${!!isCompleteDirectory}, received=${uniqueUsersMap.size}, expected=${expectedUsersCount}, sdkCode=${sdkReadCode}). Removals skipped safely.`;
+        if (device) {
+          device.lastUserSyncAt = now;
+          device.lastUserSyncStatus = 'INCOMPLETE_SKIPPED';
+          device.lastUserSyncMessage = skipMsg.slice(0, 300);
+          await device.save();
+        }
+        if (affectedBioIds.size > 0) {
+          await processShadowMode({ deviceSerial, biometricUserIds: Array.from(affectedBioIds) });
+        }
+        await BiometricSyncRun.create({
+          deviceSerial,
+          agentId: agent.agentId,
+          runType: 'USER_SYNC',
+          totalReceived: uniqueUsersMap.size,
+          acceptedCount: uniqueUsersMap.size,
+          status: 'SUCCESS',
+          errorMessage: skipMsg.slice(0, 300),
+          triggeredBy: agent.agentLabel || agent.agentId,
+          startedAt,
+          completedAt: now,
+        });
+        return {
+          syncedUsersCount: uniqueUsersMap.size,
+          reconciliationApplied: false,
+          incompleteSkipped: true,
+          reason: skipMsg,
+        };
+      }
+
+      // Verified complete directory snapshot: reconcile deletions safely
+      const activeOrPendingUsers = existingUsers.filter((du) => du.deviceStatus !== 'REMOVED_FROM_DEVICE');
+      const missingUsers = activeOrPendingUsers.filter((du) => !uniqueUsersMap.has(du.biometricUserId));
+
+      let removedCount = 0;
+      let mappingsClosed = 0;
+      let bulkRemovalHold = false;
+
+      if (missingUsers.length > 0) {
+        const isUnexpectedBulk = (
+          missingUsers.length >= 3 &&
+          (missingUsers.length / Math.max(1, activeOrPendingUsers.length)) >= 0.5 &&
+          confirmBulkRemoval !== true
+        );
+
+        if (isUnexpectedBulk) {
+          bulkRemovalHold = true;
+          const holdMsg = `Unexpected bulk removal safeguard triggered: ${missingUsers.length} of ${activeOrPendingUsers.length} enrolled staff missing in directory scan (${expCountNum} reported on machine). Existing mappings preserved pending HR/Super Admin confirmation.`;
+          if (device) {
+            device.lastUserSyncAt = now;
+            device.lastUserSyncStatus = 'BULK_REMOVAL_HOLD';
+            device.lastUserSyncMessage = holdMsg.slice(0, 300);
+            device.pendingBulkRemoval = {
+              isPending: true,
+              detectedAt: now,
+              snapshotAt: snapshotTime,
+              missingUserIds: missingUsers.map((m) => m.biometricUserId),
+              missingCount: missingUsers.length,
+              activeUsersBefore: activeOrPendingUsers.length,
+              expectedUsersCount: expCountNum,
+              reason: holdMsg.slice(0, 300),
+            };
+            await device.save();
+          }
+          auditLog.write({
+            action: 'BIOMETRIC_BULK_REMOVAL_HOLD',
+            actor: agent.agentLabel || agent.agentId,
+            details: holdMsg,
+            module: 'Biometric',
+            ip: getClientIp(req),
+          });
+        } else {
+          const uncertainStart = prevCompleteSyncAt || snapshotTime;
+          const rec = await reconcileRemovedDeviceUsers({
+            deviceSerial,
+            missingUsers,
+            snapshotTime,
+            uncertainWindowStart: uncertainStart,
+            actorName: agent.agentLabel || agent.agentId,
+            actorId: null,
+          });
+          removedCount = rec.removedBioIds.length;
+          mappingsClosed = rec.mappingsClosed;
+          for (const bid of rec.removedBioIds) affectedBioIds.add(bid);
+        }
+      }
+
+      if (!bulkRemovalHold && device) {
+        device.lastUserSyncAt = now;
+        device.lastCompleteUserSyncAt = snapshotTime;
+        device.lastUserSyncStatus = 'SUCCESS';
+        device.lastUserSyncMessage = `Verified complete directory: ${uniqueUsersMap.size} enrolled (${newUsersCount} new, ${updatedNamesCount} name updates, ${removedCount} removed, ${reEnrolledCount} re-enrolled).`;
+        device.pendingBulkRemoval = {
+          isPending: false,
+          detectedAt: null,
+          snapshotAt: null,
+          missingUserIds: [],
+          missingCount: 0,
+          activeUsersBefore: 0,
+          expectedUsersCount: 0,
+          reason: '',
+        };
+        await device.save();
+      }
+
+      if (affectedBioIds.size > 0) {
+        await processShadowMode({ deviceSerial, biometricUserIds: Array.from(affectedBioIds) });
+      }
+
+      await BiometricSyncRun.create({
+        deviceSerial,
+        agentId: agent.agentId,
+        runType: 'USER_SYNC',
+        totalReceived: uniqueUsersMap.size,
+        acceptedCount: uniqueUsersMap.size,
+        status: 'SUCCESS',
+        errorMessage: bulkRemovalHold
+          ? `Bulk removal hold: ${missingUsers.length} missing IDs awaiting confirmation`
+          : `Verified ${uniqueUsersMap.size} users (${removedCount} removed, ${mappingsClosed} mappings closed, ${reEnrolledCount} re-enrolled, ${nameReviewFlaggedCount} identity review)`,
+        triggeredBy: agent.agentLabel || agent.agentId,
+        startedAt,
+        completedAt: now,
       });
-    }
 
-    if (ops.length > 0) {
-      await BiometricDeviceUser.bulkWrite(ops, { ordered: false });
-    }
-
-    await BiometricSyncRun.create({
-      deviceSerial: agent.deviceSerial,
-      agentId: agent.agentId,
-      runType: 'USER_SYNC',
-      totalReceived: ops.length,
-      acceptedCount: ops.length,
-      status: 'SUCCESS',
-      triggeredBy: agent.agentLabel || agent.agentId,
+      return {
+        syncedUsersCount: uniqueUsersMap.size,
+        reconciliationApplied: !bulkRemovalHold,
+        bulkRemovalHold,
+        newUsersCount,
+        updatedNamesCount,
+        removedCount,
+        mappingsClosed,
+        reEnrolledCount,
+        nameReviewFlaggedCount,
+      };
     });
 
-    return res.json({ success: true, data: { syncedUsersCount: ops.length } });
+    return res.json({ success: true, data: payloadSummary });
   } catch (err) {
     return res.status(500).json({ success: false, message: err.message });
   }
@@ -659,11 +1133,27 @@ router.get('/status', restrictTo('super_admin', 'admin', 'hr'), async (req, res)
     const devices = await BiometricDevice.find({ isArchived: false }).sort({ createdAt: 1 }).lean();
     const activeAgents = await BiometricAgent.find({ status: 'ACTIVE', isArchived: false }).lean();
     const recentRuns = await BiometricSyncRun.find({}).sort({ completedAt: -1 }).limit(15).lean();
-    const [totalRawPunches, unmappedPunchesCount, mappedUsersCount, totalDeviceUsers, failedSyncCount, shadowDailyCount, hrReviewRequiredCount] = await Promise.all([
+    const [
+      totalRawPunches,
+      unmappedPunchesCount,
+      quarantinedPunchesCount,
+      mappedUsersCount,
+      totalDeviceUsers,
+      removedUsersCount,
+      remappingRequiredCount,
+      identityReviewCount,
+      failedSyncCount,
+      shadowDailyCount,
+      hrReviewRequiredCount,
+    ] = await Promise.all([
       RawBiometricPunch.countDocuments({}),
       RawBiometricPunch.countDocuments({ processingStatus: 'UNMAPPED' }),
+      RawBiometricPunch.countDocuments({ processingStatus: 'QUARANTINED_OWNERSHIP' }),
       BiometricEmployeeMapping.countDocuments({ isActive: true, isArchived: false }),
-      BiometricDeviceUser.countDocuments({ isArchived: false }),
+      BiometricDeviceUser.countDocuments({ isArchived: false, deviceStatus: { $ne: 'REMOVED_FROM_DEVICE' } }),
+      BiometricDeviceUser.countDocuments({ isArchived: false, deviceStatus: 'REMOVED_FROM_DEVICE' }),
+      BiometricDeviceUser.countDocuments({ isArchived: false, deviceStatus: 'RE_MAPPING_REQUIRED' }),
+      BiometricDeviceUser.countDocuments({ isArchived: false, identityReviewRequired: true, deviceStatus: { $ne: 'REMOVED_FROM_DEVICE' } }),
       BiometricSyncRun.countDocuments({ status: 'FAILED' }),
       BiometricShadowDaily.countDocuments({}),
       BiometricShadowDaily.countDocuments({ requiresHrReview: true }),
@@ -711,9 +1201,13 @@ router.get('/status', restrictTo('super_admin', 'admin', 'hr'), async (req, res)
         stats: {
           totalRawPunches,
           unmappedPunchesCount,
+          quarantinedPunchesCount,
           mappedUsersCount,
           totalDeviceUsers,
           unmappedDeviceUsersCount: Math.max(0, totalDeviceUsers - mappedUsersCount),
+          removedUsersCount,
+          remappingRequiredCount,
+          identityReviewCount,
           failedSyncCount,
           shadowDailyCount,
           hrReviewRequiredCount,
@@ -776,9 +1270,11 @@ router.get('/raw-punches', restrictTo('super_admin', 'admin', 'hr'), async (req,
       if (Number.isInteger(bioId) && bioId > 0) filter.biometricUserId = bioId;
     }
     if (mappingFilter === 'mapped') {
-      filter.processingStatus = { $ne: 'UNMAPPED' };
+      filter.processingStatus = { $in: ['SHADOW_READY', 'APPLIED', 'IMPORTED_HISTORICAL'] };
     } else if (mappingFilter === 'unmapped') {
       filter.processingStatus = 'UNMAPPED';
+    } else if (mappingFilter === 'quarantined') {
+      filter.processingStatus = 'QUARANTINED_OWNERSHIP';
     }
 
     const [deviceUsers, employees] = await Promise.all([
@@ -896,12 +1392,22 @@ router.post('/manual-sync', restrictTo('super_admin', 'hr'), async (req, res) =>
 router.get('/users', restrictTo('super_admin', 'admin', 'hr'), async (req, res) => {
   try {
     const deviceSerial = String(req.query.deviceSerial || '2404021927').trim();
-    const [deviceUsers, activeMappings, punchCounts] = await Promise.all([
+    const [device, deviceUsers, activeMappings, punchCounts] = await Promise.all([
+      BiometricDevice.findOne({ deviceSerial, isArchived: false }).lean(),
       BiometricDeviceUser.find({ deviceSerial, isArchived: false }).sort({ biometricUserId: 1 }).lean(),
       BiometricEmployeeMapping.find({ deviceSerial, isActive: true, isArchived: false }).lean(),
       RawBiometricPunch.aggregate([
         { $match: { deviceSerial } },
-        { $group: { _id: '$biometricUserId', totalPunches: { $sum: 1 }, lastPunchUtc: { $max: '$punchTimeUtc' } } },
+        {
+          $group: {
+            _id: '$biometricUserId',
+            totalPunches: { $sum: 1 },
+            quarantinedPunches: {
+              $sum: { $cond: [{ $eq: ['$processingStatus', 'QUARANTINED_OWNERSHIP'] }, 1, 0] },
+            },
+            lastPunchUtc: { $max: '$punchTimeUtc' },
+          },
+        },
       ]),
     ]);
 
@@ -920,20 +1426,212 @@ router.get('/users', restrictTo('super_admin', 'admin', 'hr'), async (req, res) 
       const du = devById.get(bioId);
       const mp = mapByBioId.get(bioId);
       const st = statsByBioId.get(bioId);
+      const devStatus = du ? (du.deviceStatus || 'ACTIVE') : 'ACTIVE';
+
+      let uiStatus = mp ? 'MAPPED' : 'UNMAPPED';
+      if (devStatus === 'REMOVED_FROM_DEVICE') uiStatus = 'REMOVED_FROM_DEVICE';
+      else if (devStatus === 'RE_MAPPING_REQUIRED') uiStatus = 'RE_MAPPING_REQUIRED';
+
       return {
         deviceSerial,
         biometricUserId: bioId,
         registeredName: du ? du.registeredName : '',
+        previousRegisteredName: du ? (du.previousRegisteredName || '') : '',
+        lastNameChangeAt: du ? du.lastNameChangeAt : null,
         enabledOnDevice: du ? du.enabled : null,
         privilege: du ? du.privilege : 0,
+        deviceStatus: devStatus,
+        uiStatus,
+        removedFromDeviceAt: du ? du.removedFromDeviceAt : null,
+        reEnrolledAt: du ? du.reEnrolledAt : null,
+        identityReviewRequired: Boolean(du && du.identityReviewRequired),
+        identityReviewReason: du ? (du.identityReviewReason || '') : '',
+        lastSeenOnDeviceAt: du ? du.lastSeenOnDeviceAt : null,
         lastPunchAt: (du && du.lastPunchAt) || (st ? st.lastPunchUtc : null),
         totalPunchesOnVps: st ? st.totalPunches : 0,
+        quarantinedPunchesCount: st ? (st.quarantinedPunches || 0) : 0,
         mappingStatus: mp ? 'MAPPED' : 'UNMAPPED',
         mapping: mp || null,
       };
     });
 
-    res.json({ success: true, data: rows });
+    res.json({
+      success: true,
+      data: rows,
+      meta: {
+        lastUserSyncAt: device ? device.lastUserSyncAt : null,
+        lastCompleteUserSyncAt: device ? device.lastCompleteUserSyncAt : null,
+        lastUserSyncStatus: device ? (device.lastUserSyncStatus || 'NEVER') : 'NEVER',
+        lastUserSyncMessage: device ? (device.lastUserSyncMessage || '') : '',
+        pendingBulkRemoval: device ? (device.pendingBulkRemoval || { isPending: false }) : { isPending: false },
+      },
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+/**
+ * POST /api/biometric/users/confirm-bulk-removal
+ * Confirms an unexpected bulk-removal hold after HR/Super Admin review and closes affected mappings safely.
+ */
+router.post('/users/confirm-bulk-removal', restrictTo('super_admin', 'hr'), async (req, res) => {
+  try {
+    const deviceSerial = String((req.body && req.body.deviceSerial) || '2404021927').trim();
+    const out = await withDeviceSyncLock(deviceSerial, async () => {
+      const device = await BiometricDevice.findOne({ deviceSerial, isArchived: false });
+      if (!device || !device.pendingBulkRemoval || !device.pendingBulkRemoval.isPending) {
+        return { notFound: true };
+      }
+
+      const pendingIds = device.pendingBulkRemoval.missingUserIds || [];
+      const snapshotTime = device.pendingBulkRemoval.snapshotAt || new Date();
+      const prevCompleteSyncAt = device.lastCompleteUserSyncAt ? new Date(device.lastCompleteUserSyncAt) : null;
+      const missingUsers = await BiometricDeviceUser.find({
+        deviceSerial,
+        biometricUserId: { $in: pendingIds },
+        deviceStatus: { $ne: 'REMOVED_FROM_DEVICE' },
+        isArchived: false,
+      });
+
+      const rec = await reconcileRemovedDeviceUsers({
+        deviceSerial,
+        missingUsers,
+        snapshotTime,
+        uncertainWindowStart: prevCompleteSyncAt || snapshotTime,
+        actorName: req.user.name || req.user.loginId,
+        actorId: req.user._id,
+        reason: 'Bulk device deletion confirmed by HR/Super Admin',
+      });
+
+      device.lastCompleteUserSyncAt = snapshotTime;
+      device.lastUserSyncStatus = 'SUCCESS';
+      device.lastUserSyncMessage = `Confirmed bulk removal of ${rec.removedBioIds.length} deleted user(s).`;
+      device.pendingBulkRemoval = {
+        isPending: false,
+        detectedAt: null,
+        snapshotAt: null,
+        missingUserIds: [],
+        missingCount: 0,
+        activeUsersBefore: 0,
+        expectedUsersCount: 0,
+        reason: '',
+      };
+      await device.save();
+
+      if (rec.removedBioIds.length > 0) {
+        await processShadowMode({ deviceSerial, biometricUserIds: rec.removedBioIds });
+      }
+
+      auditLog.write({
+        action: 'BIOMETRIC_BULK_REMOVAL_CONFIRMED',
+        actor: req.user.name || req.user.loginId,
+        details: `Confirmed bulk removal on ${deviceSerial}: ${rec.removedBioIds.length} user(s) marked Removed from Device, ${rec.mappingsClosed} mapping(s) closed.`,
+        module: 'Biometric',
+        ip: getClientIp(req),
+      });
+
+      return rec;
+    });
+
+    if (out.notFound) {
+      return res.status(404).json({ success: false, message: 'No pending bulk removal confirmation found.' });
+    }
+    res.json({ success: true, data: out });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+/**
+ * POST /api/biometric/users/dismiss-bulk-removal
+ * Dismisses a bulk-removal hold without modifying mappings (e.g. accidental partial machine state).
+ */
+router.post('/users/dismiss-bulk-removal', restrictTo('super_admin', 'hr'), async (req, res) => {
+  try {
+    const deviceSerial = String((req.body && req.body.deviceSerial) || '2404021927').trim();
+    const device = await BiometricDevice.findOne({ deviceSerial, isArchived: false });
+    if (!device || !device.pendingBulkRemoval || !device.pendingBulkRemoval.isPending) {
+      return res.status(404).json({ success: false, message: 'No pending bulk removal hold found.' });
+    }
+    device.pendingBulkRemoval = {
+      isPending: false,
+      detectedAt: null,
+      snapshotAt: null,
+      missingUserIds: [],
+      missingCount: 0,
+      activeUsersBefore: 0,
+      expectedUsersCount: 0,
+      reason: '',
+    };
+    device.lastUserSyncStatus = 'INCOMPLETE_SKIPPED';
+    device.lastUserSyncMessage = 'Bulk removal alert dismissed; existing mappings preserved.';
+    await device.save();
+
+    auditLog.write({
+      action: 'BIOMETRIC_BULK_REMOVAL_DISMISSED',
+      actor: req.user.name || req.user.loginId,
+      details: `Dismissed bulk removal hold on ${deviceSerial}; mappings preserved.`,
+      module: 'Biometric',
+      ip: getClientIp(req),
+    });
+
+    res.json({ success: true });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+/**
+ * POST /api/biometric/users/:biometricUserId/confirm-identity
+ * HR / Super Admin confirms a device-side name update still belongs to the currently mapped employee.
+ */
+router.post('/users/:biometricUserId/confirm-identity', restrictTo('super_admin', 'hr'), async (req, res) => {
+  try {
+    const bioId = Number(req.params.biometricUserId);
+    const deviceSerial = String((req.body && req.body.deviceSerial) || '2404021927').trim();
+    if (!Number.isInteger(bioId) || bioId <= 0) {
+      return res.status(400).json({ success: false, message: 'Valid biometricUserId is required.' });
+    }
+
+    const result = await withDeviceSyncLock(deviceSerial, async () => {
+      const du = await BiometricDeviceUser.findOne({ deviceSerial, biometricUserId: bioId, isArchived: false });
+      if (!du) return { notFound: true };
+      if (du.deviceStatus === 'REMOVED_FROM_DEVICE') {
+        return { invalidState: 'Cannot confirm identity for a user currently removed from the device.' };
+      }
+
+      const activeMapping = await BiometricEmployeeMapping.findOne({
+        deviceSerial,
+        biometricUserId: bioId,
+        isActive: true,
+        isArchived: false,
+      });
+      if (!activeMapping) {
+        return { invalidState: 'No active HR mapping found. Please create a fresh mapping instead.' };
+      }
+
+      du.identityReviewRequired = false;
+      du.identityReviewReason = '';
+      du.ownershipQuarantineAfterUtc = null;
+      du.deviceStatus = 'ACTIVE';
+      await du.save();
+
+      auditLog.write({
+        action: 'BIOMETRIC_USER_IDENTITY_CONFIRMED',
+        actor: req.user.name || req.user.loginId,
+        details: `Confirmed device Enroll ID ${bioId} ("${du.registeredName}") belongs to [${activeMapping.employeeCode || ''}] ${activeMapping.employeeName}.`,
+        module: 'Biometric',
+        ip: getClientIp(req),
+      });
+
+      const shadowSummary = await processShadowMode({ deviceSerial, biometricUserIds: [bioId] });
+      return { user: du, shadowSummary };
+    });
+
+    if (result.notFound) return res.status(404).json({ success: false, message: 'Biometric device user not found.' });
+    if (result.invalidState) return res.status(400).json({ success: false, message: result.invalidState });
+    res.json({ success: true, data: result });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
   }
@@ -995,29 +1693,52 @@ router.post('/mappings', restrictTo('super_admin', 'hr'), async (req, res) => {
       return res.status(400).json({ success: false, message: 'Invalid effectiveFrom date.' });
     }
 
-    const mapping = await BiometricEmployeeMapping.create({
-      deviceSerial: serial,
-      biometricUserId: bioId,
-      employeeId: emp._id,
-      employeeCode: emp.employeeCode || '',
-      employeeName: emp.fullName || '',
-      isActive: true,
-      effectiveFrom: effDate,
-      createdBy: req.user._id,
-      createdByName: req.user.name || req.user.loginId || '',
-      isArchived: false,
+    const out = await withDeviceSyncLock(serial, async () => {
+      const devUser = await BiometricDeviceUser.findOne({ deviceSerial: serial, biometricUserId: bioId, isArchived: false });
+      if (devUser && devUser.deviceStatus === 'REMOVED_FROM_DEVICE') {
+        return {
+          status: 400,
+          message: `Enrollment ID ${bioId} is currently marked Removed from Device. Re-enroll the staff member on the biometric machine and sync first.`,
+        };
+      }
+
+      const mapping = await BiometricEmployeeMapping.create({
+        deviceSerial: serial,
+        biometricUserId: bioId,
+        employeeId: emp._id,
+        employeeCode: emp.employeeCode || '',
+        employeeName: emp.fullName || '',
+        isActive: true,
+        effectiveFrom: effDate,
+        createdBy: req.user._id,
+        createdByName: req.user.name || req.user.loginId || '',
+        isArchived: false,
+      });
+
+      if (devUser) {
+        devUser.deviceStatus = 'ACTIVE';
+        devUser.identityReviewRequired = false;
+        devUser.identityReviewReason = '';
+        devUser.ownershipQuarantineAfterUtc = null;
+        await devUser.save();
+      }
+
+      auditLog.write({
+        action: 'BIOMETRIC_USER_MAP',
+        actor: req.user.name || req.user.loginId,
+        details: `Mapped (${serial}, ID ${bioId}) -> [${emp.employeeCode || ''}] ${emp.fullName} effective ${effDate.toISOString()}`,
+        module: 'Biometric',
+        ip: getClientIp(req),
+      });
+
+      const shadowSummary = await processShadowMode({ deviceSerial: serial, biometricUserIds: [bioId] });
+      return { status: 201, data: mapping, shadowSummary };
     });
 
-    auditLog.write({
-      action: 'BIOMETRIC_USER_MAP',
-      actor: req.user.name || req.user.loginId,
-      details: `Mapped (${serial}, ID ${bioId}) -> [${emp.employeeCode || ''}] ${emp.fullName} effective ${effDate.toISOString()}`,
-      module: 'Biometric',
-      ip: getClientIp(req),
-    });
-
-    const shadowSummary = await processShadowMode({ deviceSerial: serial, biometricUserIds: [bioId] });
-    res.status(201).json({ success: true, data: mapping, shadowSummary });
+    if (out.status !== 201) {
+      return res.status(out.status).json({ success: false, message: out.message });
+    }
+    res.status(201).json({ success: true, data: out.data, shadowSummary: out.shadowSummary });
   } catch (err) {
     if (err && err.code === 11000) {
       return res.status(409).json({
@@ -1096,6 +1817,19 @@ router.patch('/mappings/:id', restrictTo('super_admin', 'hr'), async (req, res) 
       module: 'Biometric',
       ip: getClientIp(req),
     });
+
+    // Clear any pending identity review on the device user since HR explicitly re-mapped it
+    await BiometricDeviceUser.updateOne(
+      { deviceSerial: existing.deviceSerial, biometricUserId: existing.biometricUserId, isArchived: false },
+      {
+        $set: {
+          deviceStatus: 'ACTIVE',
+          identityReviewRequired: false,
+          identityReviewReason: '',
+          ownershipQuarantineAfterUtc: null,
+        },
+      }
+    );
 
     // Only process shadow records cleanly against effective ranges (old punches retain prior mapping)
     const shadowSummary = await processShadowMode({ deviceSerial: existing.deviceSerial, biometricUserIds: [existing.biometricUserId] });

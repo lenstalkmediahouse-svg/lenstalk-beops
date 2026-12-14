@@ -19,6 +19,7 @@ const config = require('../src/config');
 const getModel = require('../src/modules/generic/generic.model');
 const {
   BiometricDevice,
+  BiometricDeviceUser,
   BiometricConfigSettings,
   ensureBiometricIndexes,
 } = require('../src/modules/biometric/biometric.models');
@@ -36,9 +37,10 @@ async function inspectExistingAttendance(Att) {
     { $limit: 10 },
   ]);
 
-  const [hasGlobalCfg, hasDefaultDevice] = await Promise.all([
+  const [hasGlobalCfg, hasDefaultDevice, missingDeviceUserStatus] = await Promise.all([
     BiometricConfigSettings.exists({ key: 'global' }),
     BiometricDevice.exists({ deviceSerial: '2404021927' }),
+    BiometricDeviceUser.countDocuments({ deviceStatus: { $exists: false } }),
   ]);
 
   return {
@@ -49,6 +51,7 @@ async function inspectExistingAttendance(Att) {
     legacyDuplicateUserDatePairs: dupSample.length,
     missingGlobalConfig: hasGlobalCfg ? 0 : 1,
     missingDefaultDevice: hasDefaultDevice ? 0 : 1,
+    missingDeviceUserStatus,
   };
 }
 
@@ -90,6 +93,7 @@ async function runMigration({ mongoUri, apply = false, rollback = false, closeCo
       if (preStats.missingOverrideFlag > 0) plannedActions.push(`Backfill isManualOverride=false on ${preStats.missingOverrideFlag} attendance_records`);
       if (preStats.missingGlobalConfig > 0) plannedActions.push('Seed global biometric_config_settings (shadowModeOnly: true, biometricAttendanceEnabled: false)');
       if (preStats.missingDefaultDevice > 0) plannedActions.push('Register default Secureye S-B8CB device record (SN 2404021927 @ 192.168.29.11:5005)');
+      if (preStats.missingDeviceUserStatus > 0) plannedActions.push(`Backfill deviceStatus=ACTIVE on ${preStats.missingDeviceUserStatus} biometric_device_users`);
 
       return {
         mode: 'DRY_RUN',
@@ -159,6 +163,12 @@ async function runMigration({ mongoUri, apply = false, rollback = false, closeCo
         },
       },
       { upsert: true }
+    );
+
+    // Step 3b: Backfill lifecycle status safely on existing device users
+    await BiometricDeviceUser.updateMany(
+      { deviceStatus: { $exists: false } },
+      { $set: { deviceStatus: 'ACTIVE', identityReviewRequired: false } }
     );
 
     // Step 4: Build biometric schema indexes
