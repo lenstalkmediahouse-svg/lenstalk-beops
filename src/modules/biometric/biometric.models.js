@@ -306,6 +306,11 @@ const biometricConfigSettingsSchema = new mongoose.Schema(
     shadowModeOnly: { type: Boolean, default: true },
     biometricAttendanceEnabled: { type: Boolean, default: false },
     historicalImportCutoffDate: { type: String, default: '' },
+    biometricActivatedAt: { type: Date, default: null },
+    biometricActivatedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+    biometricActivatedByName: { type: String, default: '' },
+    biometricActivationCutoffUtc: { type: Date, default: null },
+    biometricActivationCutoffIst: { type: String, default: '' },
     // Configurable FILO & Sync Policy Defaults
     fullDayMinutes: { type: Number, default: 480 },
     halfDayMinutes: { type: Number, default: 240 },

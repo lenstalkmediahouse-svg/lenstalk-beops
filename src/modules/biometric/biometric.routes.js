@@ -575,9 +575,9 @@ router.post('/agents/ingest-punches', authenticateBiometricAgent, async (req, re
       agent.lastSyncError = '';
       await agent.save();
 
-      // Execute shadow-mode synthesis & quarantine reconciliation (never alters attendance_records)
+      // Execute shadow/live FILO attendance synthesis & quarantine reconciliation
       const cfg = await getOrInitGlobalConfig();
-      if (cfg.shadowModeOnly && seenBioUserIds.size > 0) {
+      if ((cfg.shadowModeOnly || cfg.biometricAttendanceEnabled) && seenBioUserIds.size > 0) {
         await processShadowMode({ deviceSerial, biometricUserIds: Array.from(seenBioUserIds) });
       }
 
@@ -2225,6 +2225,71 @@ router.get('/policy', restrictTo('super_admin', 'admin', 'hr'), async (req, res)
         ...normalizePolicy(cfg),
         shadowModeOnly: cfg.shadowModeOnly !== false,
         biometricAttendanceEnabled: cfg.biometricAttendanceEnabled === true,
+        biometricActivatedAt: cfg.biometricActivatedAt || null,
+        biometricActivationCutoffUtc: cfg.biometricActivationCutoffUtc || null,
+        biometricActivationCutoffIst: cfg.biometricActivationCutoffIst || '',
+      },
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+/**
+ * POST /api/biometric/activate-production
+ * Super Admin ONLY: switches from Shadow Mode to Phase 3G Live Biometric Attendance
+ * using an explicit IST cutoff timestamp (never overwrites or imports historical records).
+ */
+router.post('/activate-production', restrictTo('super_admin'), async (req, res) => {
+  try {
+    const [activeDeviceCount, activeMappingCount] = await Promise.all([
+      BiometricDevice.countDocuments({ status: 'ACTIVE', isArchived: false }),
+      BiometricEmployeeMapping.countDocuments({ isActive: true, isArchived: false }),
+    ]);
+
+    if (activeDeviceCount === 0) {
+      return res.status(400).json({ success: false, message: 'Cannot activate Phase 3G: no active biometric device registered.' });
+    }
+    if (activeMappingCount === 0) {
+      return res.status(400).json({ success: false, message: 'Cannot activate Phase 3G: no active employee mappings exist.' });
+    }
+
+    const now = new Date();
+    const cutoffInput = req.body && req.body.cutoffTimestampUtc ? new Date(req.body.cutoffTimestampUtc) : now;
+    if (Number.isNaN(cutoffInput.getTime())) {
+      return res.status(400).json({ success: false, message: 'Invalid cutoffTimestampUtc.' });
+    }
+    const cutoffIstParts = toIstParts(cutoffInput);
+    const cutoffIstIso = `${cutoffIstParts.dateStr}T${cutoffIstParts.timeStr}:00+05:30`;
+
+    const cfg = await getOrInitGlobalConfig();
+    cfg.shadowModeOnly = false;
+    cfg.biometricAttendanceEnabled = true;
+    cfg.biometricActivatedAt = now;
+    cfg.biometricActivatedBy = req.user._id;
+    cfg.biometricActivatedByName = req.user.name || req.user.loginId || 'Super Admin';
+    cfg.biometricActivationCutoffUtc = cutoffInput;
+    cfg.biometricActivationCutoffIst = cutoffIstIso;
+    cfg.updatedBy = req.user._id;
+    await cfg.save();
+
+    auditLog.write({
+      action: 'BIOMETRIC_PHASE3G_ACTIVATED',
+      actor: req.user.name || req.user.loginId,
+      details: `Activated Phase 3G official biometric attendance (shadowModeOnly=false, biometricAttendanceEnabled=true) with IST cutoff ${cutoffIstIso}. Historical attendance preserved.`,
+      module: 'Biometric',
+      ip: getClientIp(req),
+    });
+
+    res.json({
+      success: true,
+      data: {
+        ...normalizePolicy(cfg),
+        shadowModeOnly: false,
+        biometricAttendanceEnabled: true,
+        biometricActivatedAt: cfg.biometricActivatedAt,
+        biometricActivationCutoffUtc: cfg.biometricActivationCutoffUtc,
+        biometricActivationCutoffIst: cfg.biometricActivationCutoffIst,
       },
     });
   } catch (err) {

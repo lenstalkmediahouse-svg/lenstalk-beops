@@ -5,6 +5,7 @@ const {
   RawBiometricPunch,
   BiometricShadowDaily,
 } = require('./biometric.models');
+const Employee = require('../employees/employee.model');
 const getGenericModel = require('../generic/generic.model');
 
 const IST_OFFSET_MS = 330 * 60 * 1000; // Asia/Kolkata (+05:30)
@@ -319,7 +320,7 @@ async function processShadowMode({ deviceSerial, biometricUserIds }) {
     RawBiometricPunch.find({
       deviceSerial,
       biometricUserId: { $in: uniqueIds },
-      processingStatus: { $in: ['UNMAPPED', 'SHADOW_READY', 'QUARANTINED_OWNERSHIP'] },
+      processingStatus: { $in: ['UNMAPPED', 'SHADOW_READY', 'APPLIED', 'QUARANTINED_OWNERSHIP'] },
     }).sort({ punchTimeUtc: 1 }),
   ]);
 
@@ -424,8 +425,9 @@ async function processShadowMode({ deviceSerial, biometricUserIds }) {
     }
 
     const empIdStr = mapping.employeeId.toString();
+    const targetNextStatus = p.processingStatus === 'APPLIED' ? 'APPLIED' : 'SHADOW_READY';
     if (
-      p.processingStatus !== 'SHADOW_READY' ||
+      p.processingStatus !== targetNextStatus ||
       !p.mappedEmployeeId ||
       p.mappedEmployeeId.toString() !== empIdStr ||
       p.ownershipVerified === false ||
@@ -436,12 +438,12 @@ async function processShadowMode({ deviceSerial, biometricUserIds }) {
           filter: { _id: p._id },
           update: {
             $set: {
-              processingStatus: 'SHADOW_READY',
+              processingStatus: targetNextStatus,
               mappedEmployeeId: mapping.employeeId,
               ownershipVerified: true,
               quarantineReason: '',
               processedAt: new Date(),
-              processingNote: 'Shadow mode synthesized only',
+              processingNote: targetNextStatus === 'APPLIED' ? 'Applied to official attendance' : 'Shadow mode synthesized only',
             },
           },
         },
@@ -475,9 +477,22 @@ async function processShadowMode({ deviceSerial, biometricUserIds }) {
   const affectedMonths = Array.from(new Set(affectedDates.map((d) => d.slice(0, 7))));
   const affectedMonthLabels = affectedMonths.map(monthLabelFromYYYYMM).filter(Boolean);
 
+  const empDocs = affectedEmpIds.length > 0
+    ? await Employee.find({ _id: { $in: affectedEmpIds } }).select('_id userId fullName employeeCode').lean()
+    : [];
+  const empById = new Map(empDocs.map((e) => [e._id.toString(), e]));
+  const affectedUserIds = empDocs.map((e) => e.userId ? e.userId.toString() : '').filter(Boolean);
+
   const [existingAtts, holidays, approvedLeaves, salarySlips] = affectedDates.length > 0
     ? await Promise.all([
-        Att.find({ employeeId: { $in: affectedEmpIds }, date: { $in: affectedDates }, isArchived: { $ne: true } }).lean(),
+        Att.find({
+          $or: [
+            { employeeId: { $in: affectedEmpIds } },
+            ...(affectedUserIds.length > 0 ? [{ userId: { $in: affectedUserIds } }] : []),
+          ],
+          date: { $in: affectedDates },
+          isArchived: { $ne: true },
+        }).lean(),
         Holidays.find({ date: { $in: affectedDates }, isArchived: { $ne: true } }).lean(),
         Leaves.find({ employeeId: { $in: affectedEmpIds }, status: 'approved', isArchived: { $ne: true } }).lean(),
         Salary.find({
@@ -488,16 +503,31 @@ async function processShadowMode({ deviceSerial, biometricUserIds }) {
       ])
     : [[], [], [], []];
 
-  const attByEmpDate = new Map(existingAtts.map((a) => [`${String(a.employeeId || '')}|${a.date}`, a]));
+  const attByEmpDate = new Map();
+  const attByUserDate = new Map();
+  for (const a of existingAtts) {
+    if (a.employeeId) attByEmpDate.set(`${String(a.employeeId)}|${a.date}`, a);
+    if (a.userId) attByUserDate.set(`${String(a.userId)}|${a.date}`, a);
+  }
   const holidayByDate = new Map(holidays.map((h) => [h.date, h]));
   const anySlipSet = new Set(salarySlips.map((s) => `${String(s.employeeId || '')}|${String(s.month || '')}`));
   const paidSlipSet = new Set(
     salarySlips.filter((s) => s.status === 'paid').map((s) => `${String(s.employeeId || '')}|${String(s.month || '')}`)
   );
 
+  const liveAttendanceEnabled = Boolean(rawCfg && rawCfg.biometricAttendanceEnabled === true && rawCfg.shadowModeOnly === false);
+  const cutoffUtc = rawCfg && rawCfg.biometricActivationCutoffUtc ? new Date(rawCfg.biometricActivationCutoffUtc) : null;
+  const hasValidCutoff = Boolean(cutoffUtc && !Number.isNaN(cutoffUtc.getTime()));
+
   let shadowDaysUpdated = 0;
+  let liveAttendanceUpdated = 0;
 
   for (const dayInfo of affectedDayKeys.values()) {
+    const empStr = dayInfo.employeeId.toString();
+    const empDoc = empById.get(empStr) || null;
+    const targetUserId = empDoc && empDoc.userId ? empDoc.userId.toString() : '';
+    const existingAtt = attByEmpDate.get(`${empStr}|${dayInfo.date}`) || (targetUserId ? attByUserDate.get(`${targetUserId}|${dayInfo.date}`) : null) || null;
+
     const dayPunches = await RawBiometricPunch.find({
       deviceSerial,
       mappedEmployeeId: dayInfo.employeeId,
@@ -511,11 +541,19 @@ async function processShadowMode({ deviceSerial, biometricUserIds }) {
         date: dayInfo.date,
         deviceSerial,
       });
+      if (
+        liveAttendanceEnabled &&
+        hasValidCutoff &&
+        existingAtt &&
+        existingAtt.source === 'biometric' &&
+        existingAtt.isManualOverride !== true &&
+        existingAtt.isFinalized !== true
+      ) {
+        await Att.deleteOne({ _id: existingAtt._id });
+      }
       continue;
     }
 
-    const empStr = dayInfo.employeeId.toString();
-    const existingAtt = attByEmpDate.get(`${empStr}|${dayInfo.date}`) || null;
     const holiday = holidayByDate.get(dayInfo.date) || null;
     const approvedLeave = approvedLeaves.find(
       (l) => String(l.employeeId || '') === empStr && l.fromDate <= dayInfo.date && (l.toDate || l.fromDate) >= dayInfo.date
@@ -536,7 +574,7 @@ async function processShadowMode({ deviceSerial, biometricUserIds }) {
     });
     if (!filo) continue;
 
-    await BiometricShadowDaily.findOneAndUpdate(
+    const shadowDoc = await BiometricShadowDaily.findOneAndUpdate(
       { employeeId: dayInfo.employeeId, date: dayInfo.date, deviceSerial },
       {
         $set: {
@@ -581,6 +619,87 @@ async function processShadowMode({ deviceSerial, biometricUserIds }) {
       { upsert: true, returnDocument: 'after' }
     );
     shadowDaysUpdated++;
+
+    // Phase 3G: Official live attendance generation ONLY when enabled and strictly >= IST activation cutoff
+    if (liveAttendanceEnabled && hasValidCutoff) {
+      const cutoffMs = cutoffUtc.getTime();
+      const livePunches = dayPunches.filter((p) => new Date(p.punchTimeUtc).getTime() >= cutoffMs);
+      if (livePunches.length > 0) {
+        const isProtectedExisting = Boolean(
+          existingAtt &&
+          (existingAtt.isManualOverride === true ||
+            ['hr_correction', 'manual', 'self_checkin', 'auto_absent'].includes(existingAtt.source) ||
+            existingAtt.isFinalized === true)
+        );
+        if (!isProtectedExisting) {
+          const liveFilo = calculateDailyFiloFromPunches(livePunches, policy, {
+            dateStr: dayInfo.date,
+            todayIst,
+            existingAtt,
+            approvedLeave,
+            holiday,
+            generatedPayrollSlip,
+            finalizedSalarySlip,
+          });
+          if (liveFilo) {
+            const attPayload = {
+              userId: targetUserId,
+              employeeId: empStr,
+              employeeCode: (empDoc && empDoc.employeeCode) || dayInfo.employeeCode || '',
+              employeeName: (empDoc && empDoc.fullName) || dayInfo.employeeName || '',
+              date: dayInfo.date,
+              month: liveFilo.monthStr,
+              checkInAt: liveFilo.firstPunchIst,
+              checkOutAt: liveFilo.lastPunchIst || '',
+              status: liveFilo.derivedStatus,
+              source: 'biometric',
+              biometricLocked: true,
+              isManualOverride: false,
+              isArchived: false,
+              deviceSerial,
+              biometricUserId: dayInfo.biometricUserId,
+              elapsedMinutes: liveFilo.elapsedMinutes,
+              durationLabel: liveFilo.durationLabel,
+              classification: liveFilo.classification,
+              requiresHrReview: liveFilo.requiresHrReview,
+              overnightException: liveFilo.overnightException,
+              reviewReasons: liveFilo.reviewReasons,
+              remarks: liveFilo.requiresHrReview ? liveFilo.reviewReasons.slice(0, 2).join('; ').slice(0, 300) : '',
+              lastBiometricSyncAt: new Date(),
+            };
+
+            let savedAtt;
+            if (existingAtt && existingAtt.source === 'biometric') {
+              savedAtt = await Att.findByIdAndUpdate(
+                existingAtt._id,
+                { $set: attPayload },
+                { returnDocument: 'after' }
+              );
+            } else {
+              savedAtt = await Att.create(attPayload);
+            }
+
+            if (savedAtt) {
+              liveAttendanceUpdated++;
+              await RawBiometricPunch.updateMany(
+                { _id: { $in: livePunches.map((x) => x._id) } },
+                {
+                  $set: {
+                    processingStatus: 'APPLIED',
+                    attendanceRecordId: savedAtt._id,
+                    shadowDayId: shadowDoc ? shadowDoc._id : null,
+                    ownershipVerified: true,
+                    quarantineReason: '',
+                    processedAt: new Date(),
+                    processingNote: 'Applied to official attendance',
+                  },
+                }
+              );
+            }
+          }
+        }
+      }
+    }
   }
 
   return {
@@ -588,6 +707,7 @@ async function processShadowMode({ deviceSerial, biometricUserIds }) {
     unmappedPunchesCount,
     quarantinedPunchesCount,
     shadowDaysUpdated,
+    liveAttendanceUpdated,
   };
 }
 

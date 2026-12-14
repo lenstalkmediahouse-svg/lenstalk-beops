@@ -29,6 +29,30 @@ function getClientIp(req) {
 
 router.use(authenticate);
 
+/**
+ * GET /api/attendance/mode
+ * Accessible to all authenticated users so employee portals hide manual check-in/out when Phase 3G is active.
+ */
+router.get('/mode', async (req, res) => {
+  try {
+    const cfg = await BiometricConfigSettings.findOne({ key: 'global' }).lean();
+    const enabled = !!(cfg && cfg.biometricAttendanceEnabled === true);
+    const shadowOnly = cfg ? cfg.shadowModeOnly !== false : true;
+    res.json({
+      success: true,
+      data: {
+        biometricAttendanceEnabled: enabled,
+        shadowModeOnly: shadowOnly,
+        manualCheckInDisabled: enabled,
+        biometricActivationCutoffUtc: cfg ? (cfg.biometricActivationCutoffUtc || null) : null,
+        biometricActivationCutoffIst: cfg ? (cfg.biometricActivationCutoffIst || '') : '',
+      },
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
 router.get('/', async (req, res) => {
   try {
     const Model = Att();
@@ -342,8 +366,9 @@ router.patch('/:id', authenticate, async (req, res) => {
     }
 
     const explicitReason = String(req.body.correctionReason || req.body.reason || req.body.remarks || '').trim();
-    if ((existing.source === 'biometric' || existing.biometricLocked) && explicitReason.length < 3) {
-      return res.status(400).json({ message: 'correctionReason or remarks (min 3 chars) is required when overriding a biometric record.' });
+    const bioActiveNow = await isBiometricOnlyActive();
+    if ((existing.source === 'biometric' || existing.biometricLocked || bioActiveNow) && explicitReason.length < 3) {
+      return res.status(400).json({ message: 'correctionReason or remarks (min 3 chars) is required when editing or overriding attendance records.' });
     }
 
     const reason = explicitReason || 'HR/Admin attendance edit';
