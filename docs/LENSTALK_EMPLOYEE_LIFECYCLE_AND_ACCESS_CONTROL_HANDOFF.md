@@ -123,3 +123,29 @@ Never run `mongorestore --drop` against `lenstalk_os` after deployment, as that 
   - `GET /api/employees?context=payroll_history` returns `18` employees (`susri0021InSalaryFilter: false`, `ritwik0009InSalaryFilter: true`, `dup0030InSalaryFilter: false`).
   - `GET /api/employees?context=pending_settlement` preserves `9` unpaid slips across `7` inactive staff.
   - Live Biometric config verified: `shadowModeOnly: false`, `biometricAttendanceEnabled: true`, agent `agt_080a8a308077c46f` `ACTIVE`, `raw_biometric_punches: 2,373`.
+
+---
+
+## 7. Attendance Automation, Reconciliation, PDF Report & Access Control UI Update (`2026-12-15`)
+
+- **Backend Commit:** `ae38bce15e5081e0b1e930f6b70b572db7007fe7` (`main` — `lenstalk-beops`)
+- **Frontend Commit:** `72b390dd56890223512b3d17b1c0b590fe37557d` (`main` — `lenstalk_ops`, bundle `assets/index-DnTlyRor.js`)
+- **VPS Backup & Rollback Directory:** `/root/backups/pre-att-auto-20261215_103801/`
+
+### 7.1 Server-Side 7:00 PM IST Auto-Absent & Missed-Job Recovery
+- Scheduler [`src/cron/attendanceCron.js`](../src/cron/attendanceCron.js) + service [`src/modules/attendance/attendance.automation.js`](../src/modules/attendance/attendance.automation.js):
+  - Daily cron at **19:00 `Asia/Kolkata`** (`0 19 * * *`), plus startup catch-up and 15-minute recovery check (`runScheduledAutoAbsentCheck`) guarded by an in-process mutex and `autoAbsentActivationDateIst: "2026-12-15"` on `BiometricConfigSettings` (`key: 'global'`).
+  - Never retroactively marks historical dates prior to `autoAbsentActivationDateIst` absent, and never marks today absent prior to 19:00 IST.
+  - Excludes inactive/archived/superseded staff, pre-joining dates, approved leaves, holidays (`lenstalk_holidays_v1`), Sundays (`dayOfWeek === 0`), HR manual/outdoor overrides, existing attendance records, and any employee with a raw biometric punch on that date.
+- **Reversible Auto-Absent Reconciliation (`biometric.processor.js`):**
+  - System-generated `source: 'auto_absent'` records are no longer treated as manual overrides; when delayed or post-7 PM biometric punches arrive, `processShadowMode` reconciles the `auto_absent` record in-place into `source: 'biometric'` (`previousAutoAbsent: true`, `autoAbsentReversedAt`, immutable `correctionHistory` entry, and `BIOMETRIC_AUTO_ABSENT_RECONCILED` audit log).
+  - Manual/HR corrections (`isManualOverride`, `hr_correction`, `manual`) and finalized payroll records remain protected and instead flag conflicts on `BiometricShadowDaily` (`requiresHrReview: true`, `wouldConflictWithManualOverride: true`).
+  - Afternoon/evening check-ins (e.g., 4 PM to 6 PM -> `2h 0m`, `SHORT_DURATION`, `requiresHrReview: true`) are recorded cleanly without restriction and never classified as no-punch Absent.
+
+### 7.2 HR Attendance Overview & A4 PDF Reporting
+- Endpoints `GET /api/attendance/daily-overview` and `GET /api/attendance/report-data` (RBAC: `super_admin`, `admin`, `hr`, `operations_head`; employees `403`).
+- `AttendancePage.jsx` displays the Biometric Sync Agent offline warning banner when heartbeat is stale, date-wise status pills (`Not Marked`, `Checked In`, `Full Day / Present`, `Half Day`, `Late`, `Absent`, `HR Review Required`, `Missing Checkout`, `Leave`, `Holiday / Weekly Off`), and a **Download Report** A4 PDF modal (`src/utils/attendancePdfReport.js` + `pdfService.js`) with searchable employee selection (including relevant historical staff), Individual / All Employees toggle, Month / Custom Date Range filter, repeated `<thead>` pagination, Lenstalk Media letterhead, HR remarks, late marks, and full summary metrics.
+
+### 7.3 Super Admin Sidebar & Access Control Filter UI
+- `src/config/navigation.jsx`: Positioned **Access Control** immediately below **Archive Vault** in Super Admin / Admin navigation.
+- `src/pages/admin/AccessControlPage.jsx`: Reordered status filters to **Active**, **Inactive**, **All**, **Suspended** with **Active** selected by default (`useState('active')`), excluding independently suspended accounts from **Inactive**, and applying search strictly within the active filter without altering Super Admin exclusivity.
