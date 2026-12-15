@@ -441,6 +441,7 @@ async function assertAssigneesEligible(payload) {
     'assignedWriterId',
     'assignedDesignerId',
     'assignedCinematographerId',
+    'checkedOutTo',
   ];
 
   const idsToCheck = [];

@@ -313,12 +313,9 @@ router.post('/', restrictTo('super_admin', 'admin', 'hr'), async (req, res) => {
       return res.status(400).json({ message: 'Cannot create new KPI record for an archived or superseded employee.' });
     }
     if (!isCanonicalActiveEmployee(emp)) {
-      const periodCheck = isEmployeeEligibleForPayrollMonth(emp, month, false);
-      if (!periodCheck.eligible) {
-        return res.status(400).json({
-          message: `Employee "${emp.fullName}" is ${emp.status} and has no verified active period during ${month}.`,
-        });
-      }
+      return res.status(400).json({
+        message: `Cannot assign performance evaluation to "${emp.fullName}" (${emp.employeeCode}) because employee status is ${emp.status}. Only active employees can be evaluated.`,
+      });
     }
 
     const scores = {

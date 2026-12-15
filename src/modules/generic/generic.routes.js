@@ -5,10 +5,19 @@ const { authenticate } = require('../../middleware/auth');
 const auditLog = require('../../middleware/auditLogger');
 const { assertAssigneesEligible } = require('../employees/employee.eligibility');
 
-const ASSIGNMENT_CHECK_COLLECTIONS = new Set(['lenstalk_ops_tasks_v1', 'lenstalk_shoots_v1', 'content_tasks']);
+const ASSIGNMENT_CHECK_COLLECTIONS = new Set([
+  'lenstalk_ops_tasks_v1',
+  'lenstalk_shoots_v1',
+  'content_tasks',
+  'lenstalk_equipment_v1',
+  'lenstalk_hr_documents_v1',
+]);
 async function operationalAssignmentGuard(req, res, next) {
   if (!['POST', 'PATCH', 'PUT'].includes(req.method)) return next();
   if (!ASSIGNMENT_CHECK_COLLECTIONS.has(req.params.module)) return next();
+  // Allow archive / restore toggles from Archive Vault without re-checking historical assignees
+  const keys = req.body ? Object.keys(req.body) : [];
+  if (req.body && req.body.isArchived !== undefined && keys.length <= 3) return next();
   const elig = await assertAssigneesEligible(req.body);
   if (!elig.ok) return res.status(elig.status).json({ message: elig.message });
   return next();

@@ -42,6 +42,40 @@ function canAssign(req) {
 }
 
 /**
+ * Validates that a target sales assignee User is active and not linked to an inactive/archived Employee.
+ */
+async function assertEligibleSalesAssignee(assignedToId) {
+  if (!assignedToId) return { ok: true };
+  if (!mongoose.isValidObjectId(assignedToId)) {
+    return { ok: false, status: 400, message: 'Invalid assigned sales user ID.' };
+  }
+  const User = require('../users/user.model');
+  const Employee = require('../employees/employee.model');
+  const { isCanonicalActiveEmployee } = require('../employees/employee.eligibility');
+
+  const u = await User.findById(assignedToId)
+    .populate('linkedEmployeeId', 'fullName employeeCode status isArchived supersededByEmployeeId')
+    .select('name status isActive suspensionLock employeeCode linkedEmployeeId');
+  if (!u || !u.isActive || u.status !== 'active' || u.suspensionLock) {
+    return { ok: false, status: 400, message: 'Cannot assign lead to an inactive or suspended user.' };
+  }
+  let linkedEmp = u.linkedEmployeeId || null;
+  if (!linkedEmp && u.employeeCode) {
+    linkedEmp = await Employee.findOne({ employeeCode: u.employeeCode, supersededByEmployeeId: null })
+      .select('fullName employeeCode status isArchived supersededByEmployeeId')
+      .lean();
+  }
+  if (linkedEmp && !isCanonicalActiveEmployee(linkedEmp)) {
+    return {
+      ok: false,
+      status: 400,
+      message: `Cannot assign lead to "${linkedEmp.fullName || u.name}" because employee status is ${linkedEmp.isArchived ? 'archived' : linkedEmp.status}.`,
+    };
+  }
+  return { ok: true };
+}
+
+/**
  * canAccessLead — true if non-admin user is assigned to OR created the lead.
  * Admins / sales_head always return true.
  */
@@ -197,6 +231,13 @@ exports.createLead = async (req, res) => {
 
     const role = req.user?.primaryRole;
     const selfAssign = ['sales_executive', 'telecaller'].includes(role);
+    const resolvedAssignee = assignedToId || (selfAssign ? req.user._id : null);
+    if (assignedToId) {
+      const assignCheck = await assertEligibleSalesAssignee(assignedToId);
+      if (!assignCheck.ok) {
+        return res.status(assignCheck.status).json({ message: assignCheck.message });
+      }
+    }
 
     const lead = await Lead.create({
       companyName: companyName.trim(),
@@ -205,7 +246,7 @@ exports.createLead = async (req, res) => {
       phone: phone.trim(),
       source: source || 'Manual',
       categoryId: categoryId || null,
-      assignedToId: assignedToId || (selfAssign ? req.user._id : null),
+      assignedToId: resolvedAssignee,
       nextFollowUpDate: nextFollowUpDate || null,
       meetingDate: meetingDate || null,
       meetingStatus: meetingStatus || 'NOT_SCHEDULED',
@@ -259,6 +300,18 @@ exports.updateLead = async (req, res) => {
       'notes', 'expectedPrice', 'finalPrice',
     ];
     if (isAdminViewer(req)) EDITABLE.push('assignedToId');
+
+    if (
+      req.body.assignedToId !== undefined &&
+      isAdminViewer(req) &&
+      req.body.assignedToId &&
+      String(req.body.assignedToId) !== String(lead.assignedToId || '')
+    ) {
+      const assignCheck = await assertEligibleSalesAssignee(req.body.assignedToId);
+      if (!assignCheck.ok) {
+        return res.status(assignCheck.status).json({ message: assignCheck.message });
+      }
+    }
 
     EDITABLE.forEach(f => {
       if (req.body[f] !== undefined) lead[f] = req.body[f];
@@ -805,6 +858,13 @@ exports.bulkAssignCategory = async (req, res) => {
       return res.status(404).json({ message: 'Category not found.' });
     }
 
+    if (assignedToId) {
+      const assignCheck = await assertEligibleSalesAssignee(assignedToId);
+      if (!assignCheck.ok) {
+        return res.status(assignCheck.status).json({ message: assignCheck.message });
+      }
+    }
+
     // Bulk update all active leads in this category
     const result = await Lead.updateMany(
       { categoryId: new mongoose.Types.ObjectId(catId), isArchived: { $ne: true } },
@@ -831,6 +891,7 @@ exports.getSalesTeam = async (req, res) => {
       return res.status(403).json({ message: 'Access denied.' });
     }
     const User = require('../users/user.model');
+    const Employee = require('../employees/employee.model');
     const { isCanonicalActiveEmployee } = require('../employees/employee.eligibility');
     const team = await User.find({
       primaryRole: { $in: ['sales_executive', 'telecaller', 'sales_head'] },
@@ -841,8 +902,23 @@ exports.getSalesTeam = async (req, res) => {
       .populate('linkedEmployeeId', 'status isArchived supersededByEmployeeId')
       .select('name loginId primaryRole employeeCode linkedEmployeeId');
 
+    const unlinkedCodes = team
+      .filter((u) => !u.linkedEmployeeId && u.employeeCode)
+      .map((u) => u.employeeCode);
+    const codeEmpMap = new Map();
+    if (unlinkedCodes.length > 0) {
+      const empsByCode = await Employee.find({
+        employeeCode: { $in: unlinkedCodes },
+        supersededByEmployeeId: null,
+      }).select('employeeCode status isArchived supersededByEmployeeId').lean();
+      for (const e of empsByCode) codeEmpMap.set(e.employeeCode, e);
+    }
+
     const eligibleTeam = team
-      .filter((u) => !u.linkedEmployeeId || isCanonicalActiveEmployee(u.linkedEmployeeId))
+      .filter((u) => {
+        const linked = u.linkedEmployeeId || (u.employeeCode ? codeEmpMap.get(u.employeeCode) : null);
+        return !linked || isCanonicalActiveEmployee(linked);
+      })
       .map((u) => ({
         _id: u._id,
         name: u.name,

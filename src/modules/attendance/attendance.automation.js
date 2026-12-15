@@ -486,7 +486,9 @@ async function getDailyAttendanceOverview(dateStrInput) {
 
   for (const r of records) {
     const emp = empById.get(String(r.employeeId || '')) || empByUserId.get(String(r.userId || '')) || null;
-    if (emp) matchedEmpIds.add(String(emp._id));
+    // Regular Daily Overview ("Today" / "By Date" All Employees) strictly includes eligible active employees
+    if (!emp || !isCanonicalActiveEmployee(emp)) continue;
+    matchedEmpIds.add(String(emp._id));
     const leave = emp ? approvedLeaves.find((l) => isApprovedLeaveCoveringDate(l, emp, dateStr)) : null;
     const durMins = computeDurationMinutes(r.checkInAt, r.checkOutAt, r.elapsedMinutes);
     const disp = resolveDisplayStatus(r, { todayIst: istNow.dateStr, approvedLeave: leave, holiday, isSunday });
@@ -572,7 +574,7 @@ async function getAttendanceReportData({ fromDate, toDate, employeeId = 'all' })
   const Holidays = getModel('lenstalk_holidays_v1');
 
   const [allEmps, records, approvedLeaves, holidays] = await Promise.all([
-    Employee.find({ supersededByEmployeeId: null }).sort({ employeeCode: 1, fullName: 1 }).lean(),
+    Employee.find({ status: 'active', isArchived: { $ne: true }, supersededByEmployeeId: null }).sort({ employeeCode: 1, fullName: 1 }).lean(),
     Att.find({ date: { $gte: cleanFrom, $lte: cleanTo }, isArchived: { $ne: true } }).lean(),
     Leaves.find({ status: 'approved', isArchived: { $ne: true } }).lean(),
     Holidays.find({ date: { $gte: cleanFrom, $lte: cleanTo }, isArchived: { $ne: true } }).lean(),
@@ -580,14 +582,8 @@ async function getAttendanceReportData({ fromDate, toDate, employeeId = 'all' })
 
   const holidayMap = new Map(holidays.map((h) => [h.date, h]));
 
-  // Selectable employees include active + historical employees relevant to the period or having records in the period
-  const recordEmpIds = new Set(records.map((r) => String(r.employeeId || '')));
-  const recordUserIds = new Set(records.map((r) => String(r.userId || '')));
-  const selectableEmployees = allEmps.filter((e) =>
-    doesEmployeeOverlapRange(e, cleanFrom, cleanTo) ||
-    recordEmpIds.has(String(e._id)) ||
-    (e.userId && recordUserIds.has(String(e.userId)))
-  );
+  // Selectable employees & All Employees PDF strictly include canonical active employees only
+  const selectableEmployees = allEmps.filter((e) => isCanonicalActiveEmployee(e));
 
   const targetEmployees = employeeId && employeeId !== 'all'
     ? selectableEmployees.filter((e) => String(e._id) === String(employeeId))
@@ -742,20 +738,15 @@ async function getMonthlyAttendanceOverview({ month: monthInput, employeeId = 'a
 
   const [agentStatus, allEmps, records, approvedLeaves, holidays] = await Promise.all([
     getBiometricAgentBannerStatus(),
-    Employee.find({ supersededByEmployeeId: null }).sort({ employeeCode: 1, fullName: 1 }).lean(),
+    Employee.find({ status: 'active', isArchived: { $ne: true }, supersededByEmployeeId: null }).sort({ employeeCode: 1, fullName: 1 }).lean(),
     Att.find({ date: { $gte: fromDate, $lte: toDate }, isArchived: { $ne: true } }).lean(),
     Leaves.find({ status: 'approved', isArchived: { $ne: true } }).lean(),
     Holidays.find({ date: { $gte: fromDate, $lte: toDate }, isArchived: { $ne: true } }).lean(),
   ]);
 
   const holidayMap = new Map(holidays.map((h) => [h.date, h]));
-  const recordEmpIds = new Set(records.map((r) => String(r.employeeId || '')));
-  const recordUserIds = new Set(records.map((r) => String(r.userId || '')));
-  const selectableEmployees = allEmps.filter((e) =>
-    doesEmployeeOverlapRange(e, fromDate, toDate) ||
-    recordEmpIds.has(String(e._id)) ||
-    (e.userId && recordUserIds.has(String(e.userId)))
-  );
+  // Monthly Overview selectableEmployees & All Employees filter strictly include canonical active employees
+  const selectableEmployees = allEmps.filter((e) => isCanonicalActiveEmployee(e));
 
   const targetEmployees = employeeId && employeeId !== 'all'
     ? selectableEmployees.filter((e) => String(e._id) === String(employeeId))
