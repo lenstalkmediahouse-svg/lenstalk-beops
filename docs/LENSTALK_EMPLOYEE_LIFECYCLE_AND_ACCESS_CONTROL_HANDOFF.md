@@ -149,3 +149,18 @@ Never run `mongorestore --drop` against `lenstalk_os` after deployment, as that 
 ### 7.3 Super Admin Sidebar & Access Control Filter UI
 - `src/config/navigation.jsx`: Positioned **Access Control** immediately below **Archive Vault** in Super Admin / Admin navigation.
 - `src/pages/admin/AccessControlPage.jsx`: Reordered status filters to **Active**, **Inactive**, **All**, **Suspended** with **Active** selected by default (`useState('active')`), excluding independently suspended accounts from **Inactive**, and applying search strictly within the active filter without altering Super Admin exclusivity.
+
+### 7.4 Attendance UI/UX Fix — Native jsPDF Reporting, Mark Absent Removal & Monthly Views (`2026-12-15`)
+- **Backend Commit:** `3692c207da4121ed928f0b7a2d89e2b29455d883` (`GET /api/attendance/monthly-overview`)
+- **Frontend Commit:** `608b383a04fdaf0d0b107c4fc4c1ba634692884b` (bundle `assets/index-D01crIKI.js`)
+- **VPS Backup:** `/root/backups/pre-att-ui-fix-20261215_110656/`
+- **PDF Root Cause & Fix (`src/utils/attendancePdfReport.js`):**
+  - Replaced external-CDN `html2pdf.js` DOM rasterization in `attendancePdfReport.js` (which suffered from CDN/CORS failures and Chromium's `32,767px` max `<canvas>` height limit on multi-page monthly/all-employee exports, while `AttendancePage.jsx` ignored `false` returns) with bundled **native vector `jsPDF`** (`import { jsPDF } from 'jspdf'`, `/lenstalk-logo.png` cached by alias `'lenstalk-logo'`).
+  - Generates crisp multi-page A4 PDFs with repeated column headers across page breaks, Lenstalk letterhead, complete employee metadata, HR remarks, late marks, and summary totals (`Working Days`, `Full Days`, `Half Days`, `Absent`, `Approved Leave`, `Holidays / Off`, `Pending Reviews`, `Late Marks`, `Total Working Hours`).
+- **Removed Manual Mark Absent Button:** Removed the manual `Mark Absents` button from `AttendancePage.jsx` while keeping the server-side 7:00 PM IST scheduler (`attendanceCron.js`) and HR correction controls fully active.
+- **Daily (`Today` default, `By Date`) & Monthly (`By Month`) Attendance Views:**
+  - Responsive toolbar combines `Today` (default), `By Date`, and `By Month` filter modes, searchable Employee filter (`All Employees` / individual selectable staff), and visible `Download Report` button.
+  - `GET /api/attendance/monthly-overview?month=YYYY-MM&employeeId=...` serves complete date-wise monthly attendance including eligible working days without punches (`Not Marked`), approved leaves, holidays/Sundays, and `Total Working Hours`, without marking future dates absent.
+- **Browser & Live Verification (`2026-12-15`):**
+  - Verified in headless Google Chrome CDP (`consoleErrorsCount: 0`) across `Individual Employee → By Month` (`2` pages, `9h 15m`), `All Employees → By Month` (`5` pages), and `Historical Employee → Custom Date Range` (`1` page, `5h 0m`) with actual downloaded `.pdf` stream text verified.
+  - Live `https://ops.lenstalkmedia.com/` (`200`), `monthlyOverviewStatus: 200` (`135` rows, `423h 21m`), `reportDataStatus: 200` (`21` employee reports), biometric live (`shadowModeOnly: false`, `biometricAttendanceEnabled: true`, agent online).
