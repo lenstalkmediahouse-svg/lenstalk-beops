@@ -1,8 +1,14 @@
 const express = require('express');
 const router = express.Router();
+const mongoose = require('mongoose');
 const { authenticate, restrictTo } = require('../../middleware/auth');
 const getModel = require('../generic/generic.model');
 const auditLog = require('../../middleware/auditLogger');
+const Employee = require('../employees/employee.model');
+const {
+  isEmployeeEligibleForPayrollMonth,
+  buildVerifiedPersonalFilter,
+} = require('../employees/employee.eligibility');
 
 const Salary = () => getModel('salary_slips');
 
@@ -39,9 +45,10 @@ router.get('/', async (req, res) => {
     const filter = {};
     if (req.query.month) filter.month = req.query.month;
     if (req.query.employeeId) filter.employeeId = req.query.employeeId;
-    // Employees only see their own slips; admin/accountant/Accounts-role see all
+    // Employees only see their own slips (verified canonical ownership); managers see all
     if (!canReadAllSalary(req.user)) {
-      filter.userId = req.user._id.toString();
+      const { filter: ownFilter } = await buildVerifiedPersonalFilter(req.user);
+      Object.assign(filter, ownFilter);
     }
     // Archive Vault: include archived; normal view: exclude archived
     if (req.query.include_archived === 'true') {
@@ -58,7 +65,31 @@ router.get('/', async (req, res) => {
 router.post('/', requireSalaryWrite, async (req, res) => {
   try {
     const Model = Salary();
-    const doc = new Model({ ...req.body, createdBy: req.user._id });
+    const { employeeId, month, settlementType } = req.body || {};
+    let resolvedUserId = req.body.userId || '';
+    let resolvedName = req.body.employee || '';
+
+    if (employeeId && mongoose.isValidObjectId(employeeId)) {
+      const emp = await Employee.findById(employeeId).lean();
+      if (!emp) {
+        return res.status(404).json({ message: 'Employee record not found.' });
+      }
+      const allowFinal = settlementType === 'final_settlement';
+      const elig = isEmployeeEligibleForPayrollMonth(emp, month, allowFinal);
+      if (!elig.eligible) {
+        return res.status(400).json({ message: elig.reason });
+      }
+      if (emp.userId) resolvedUserId = emp.userId.toString();
+      resolvedName = emp.fullName || resolvedName;
+    }
+
+    const doc = new Model({
+      ...req.body,
+      employee: resolvedName,
+      userId: resolvedUserId,
+      settlementType: settlementType === 'final_settlement' ? 'final_settlement' : 'regular',
+      createdBy: req.user._id,
+    });
     await doc.save();
     res.status(201).json(doc);
   } catch (err) { res.status(400).json({ message: err.message }); }

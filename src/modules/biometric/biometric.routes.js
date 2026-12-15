@@ -5,6 +5,7 @@ const { authenticate, restrictTo } = require('../../middleware/auth');
 const auditLog = require('../../middleware/auditLogger');
 const getGenericModel = require('../generic/generic.model');
 const Employee = require('../employees/employee.model');
+const { isCanonicalActiveEmployee } = require('../employees/employee.eligibility');
 const {
   BiometricDevice,
   BiometricAgent,
@@ -1392,7 +1393,7 @@ router.post('/manual-sync', restrictTo('super_admin', 'hr'), async (req, res) =>
 router.get('/users', restrictTo('super_admin', 'admin', 'hr'), async (req, res) => {
   try {
     const deviceSerial = String(req.query.deviceSerial || '2404021927').trim();
-    const [device, deviceUsers, activeMappings, punchCounts] = await Promise.all([
+    const [device, deviceUsers, activeMappings, punchCounts, mappedEmployees] = await Promise.all([
       BiometricDevice.findOne({ deviceSerial, isArchived: false }).lean(),
       BiometricDeviceUser.find({ deviceSerial, isArchived: false }).sort({ biometricUserId: 1 }).lean(),
       BiometricEmployeeMapping.find({ deviceSerial, isActive: true, isArchived: false }).lean(),
@@ -1409,7 +1410,10 @@ router.get('/users', restrictTo('super_admin', 'admin', 'hr'), async (req, res) 
           },
         },
       ]),
+      Employee.find({}).select('_id status isArchived supersededByEmployeeId employeeCode fullName').lean(),
     ]);
+
+    const empLookupMap = new Map(mappedEmployees.map((e) => [e._id.toString(), e]));
 
     const mapByBioId = new Map(activeMappings.map((m) => [m.biometricUserId, m]));
     const statsByBioId = new Map(punchCounts.map((s) => [s._id, s]));
@@ -1451,7 +1455,11 @@ router.get('/users', restrictTo('super_admin', 'admin', 'hr'), async (req, res) 
         totalPunchesOnVps: st ? st.totalPunches : 0,
         quarantinedPunchesCount: st ? (st.quarantinedPunches || 0) : 0,
         mappingStatus: mp ? 'MAPPED' : 'UNMAPPED',
-        mapping: mp || null,
+        mapping: mp ? {
+          ...mp,
+          mappedEmployeeStatus: empLookupMap.get(String(mp.employeeId))?.status || 'MISSING',
+          mappedEmployeeEligible: isCanonicalActiveEmployee(empLookupMap.get(String(mp.employeeId))),
+        } : null,
       };
     });
 
@@ -1683,9 +1691,15 @@ router.post('/mappings', restrictTo('super_admin', 'hr'), async (req, res) => {
       return res.status(400).json({ success: false, message: 'Valid deviceSerial, biometricUserId, and employeeId are required.' });
     }
 
-    const emp = await Employee.findOne({ _id: employeeId, isArchived: { $ne: true } });
+    const emp = await Employee.findOne({ _id: employeeId, isArchived: { $ne: true }, supersededByEmployeeId: null });
     if (!emp) {
       return res.status(404).json({ success: false, message: 'Active Employee record not found.' });
+    }
+    if (!isCanonicalActiveEmployee(emp)) {
+      return res.status(400).json({
+        success: false,
+        message: `Cannot map biometric ID to "${emp.fullName}" (${emp.employeeCode}) because employee status is "${emp.status}". Only active employees can be mapped.`,
+      });
     }
 
     const effDate = effectiveFrom ? new Date(effectiveFrom) : new Date();
@@ -1766,9 +1780,15 @@ router.patch('/mappings/:id', restrictTo('super_admin', 'hr'), async (req, res) 
     if (!existing) {
       return res.status(404).json({ success: false, message: 'Active mapping not found.' });
     }
-    const emp = await Employee.findOne({ _id: employeeId, isArchived: { $ne: true } });
+    const emp = await Employee.findOne({ _id: employeeId, isArchived: { $ne: true }, supersededByEmployeeId: null });
     if (!emp) {
       return res.status(404).json({ success: false, message: 'Active Employee record not found.' });
+    }
+    if (!isCanonicalActiveEmployee(emp)) {
+      return res.status(400).json({
+        success: false,
+        message: `Cannot re-map biometric ID to "${emp.fullName}" (${emp.employeeCode}) because employee status is "${emp.status}".`,
+      });
     }
 
     const effDate = effectiveFrom ? new Date(effectiveFrom) : new Date();
@@ -1876,6 +1896,38 @@ router.post('/mappings/:id/unmap', restrictTo('super_admin', 'hr'), async (req, 
     });
 
     res.json({ success: true, data: mapping });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+/**
+ * POST /api/biometric/reprocess
+ * Safely reprocesses mapped raw punches inside the device lock after identity or employment reconciliation.
+ */
+router.post('/reprocess', restrictTo('super_admin', 'hr'), async (req, res) => {
+  try {
+    const deviceSerial = String((req.body && req.body.deviceSerial) || '2404021927').trim();
+    const rawIds = Array.isArray(req.body?.biometricUserIds)
+      ? req.body.biometricUserIds.map((x) => Number(x)).filter(Number.isInteger)
+      : null;
+
+    const summary = await withDeviceSyncLock(deviceSerial, async () => {
+      const ids = rawIds && rawIds.length > 0
+        ? rawIds
+        : await BiometricEmployeeMapping.distinct('biometricUserId', { deviceSerial, isArchived: false });
+      return processShadowMode({ deviceSerial, biometricUserIds: ids });
+    });
+
+    auditLog.write({
+      action: 'BIOMETRIC_REPROCESS',
+      actor: req.user.name || req.user.loginId,
+      details: `Reprocessed biometric punches for ${deviceSerial} (${JSON.stringify(summary)})`,
+      module: 'Biometric',
+      ip: getClientIp(req),
+    });
+
+    res.json({ success: true, summary });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
   }

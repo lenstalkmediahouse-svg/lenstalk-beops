@@ -1,10 +1,15 @@
 const jwt = require('jsonwebtoken');
 const config = require('../config');
 const User = require('../modules/users/user.model');
+const Employee = require('../modules/employees/employee.model');
 const { ROLE_PERMISSIONS } = require('../config/roles');
 
 /**
  * Authenticate JWT token from Authorization header
+ * Enforces:
+ *  - User active status & Super Admin suspension lock
+ *  - tokenVersion + forceLogoutAt session revocation (backward-compatible for active legacy tokens)
+ *  - Linked canonical Employee employment status for employee-linked accounts
  */
 const authenticate = async (req, res, next) => {
   try {
@@ -17,8 +22,36 @@ const authenticate = async (req, res, next) => {
     const decoded = jwt.verify(token, config.jwtSecret);
 
     const user = await User.findById(decoded.userId).select('-passwordHash');
-    if (!user || user.isActive === false || ['inactive', 'suspended'].includes(user.status)) {
-      return res.status(401).json({ message: 'User account is inactive or not found.' });
+    if (
+      !user ||
+      user.isActive === false ||
+      user.suspensionLock === true ||
+      ['inactive', 'suspended'].includes(user.status)
+    ) {
+      return res.status(401).json({ message: 'User account is inactive, suspended, or not found.' });
+    }
+
+    // Session revocation check (supports both tokenVersion-stamped and pre-upgrade legacy JWTs)
+    const currentTv = Number(user.tokenVersion || 0);
+    if (typeof decoded.tv === 'number') {
+      if (decoded.tv !== currentTv) {
+        return res.status(401).json({ message: 'Session has been revoked. Please sign in again.' });
+      }
+    } else if (user.forceLogoutAt) {
+      const issuedAtMs = typeof decoded.iat === 'number' ? decoded.iat * 1000 : 0;
+      if (issuedAtMs <= new Date(user.forceLogoutAt).getTime()) {
+        return res.status(401).json({ message: 'Session has been revoked. Please sign in again.' });
+      }
+    }
+
+    // Check linked Employee lifecycle state (cannot retain active API access after deactivation/archival)
+    if (user.primaryRole !== 'super_admin' && user.linkedEmployeeId) {
+      const emp = await Employee.findById(user.linkedEmployeeId)
+        .select('status isArchived supersededByEmployeeId')
+        .lean();
+      if (!emp || emp.status !== 'active' || emp.isArchived === true || emp.supersededByEmployeeId) {
+        return res.status(401).json({ message: 'Employee employment profile is inactive or archived.' });
+      }
     }
 
     req.user = user;

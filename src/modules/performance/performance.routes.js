@@ -4,6 +4,7 @@ const mongoose = require('mongoose');
 const { authenticate, restrictTo } = require('../../middleware/auth');
 const getModel = require('../generic/generic.model');
 const Employee = require('../employees/employee.model');
+const { isCanonicalActiveEmployee, isEmployeeEligibleForPayrollMonth } = require('../employees/employee.eligibility');
 
 /**
  * Performance Module
@@ -308,6 +309,17 @@ router.post('/', restrictTo('super_admin', 'admin', 'hr'), async (req, res) => {
 
     const emp = await Employee.findById(employeeId);
     if (!emp) return res.status(404).json({ message: 'Employee not found.' });
+    if (emp.supersededByEmployeeId || emp.isArchived) {
+      return res.status(400).json({ message: 'Cannot create new KPI record for an archived or superseded employee.' });
+    }
+    if (!isCanonicalActiveEmployee(emp)) {
+      const periodCheck = isEmployeeEligibleForPayrollMonth(emp, month, false);
+      if (!periodCheck.eligible) {
+        return res.status(400).json({
+          message: `Employee "${emp.fullName}" is ${emp.status} and has no verified active period during ${month}.`,
+        });
+      }
+    }
 
     const scores = {
       attendanceScore:    Number(attendanceScore)    || 0,

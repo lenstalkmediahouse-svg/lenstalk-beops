@@ -8,6 +8,7 @@ const router = express.Router();
 const { authenticate, restrictTo } = require('../../middleware/auth');
 const getModel = require('../generic/generic.model');
 const auditLog = require('../../middleware/auditLogger');
+const { assertAssigneesEligible } = require('../employees/employee.eligibility');
 
 // ── Helper to get models ──
 const getContentTasksModel  = () => getModel('content_tasks');
@@ -30,6 +31,8 @@ router.get('/content-tasks', authenticate, async (req, res) => {
 
 router.post('/content-tasks', authenticate, async (req, res) => {
   try {
+    const elig = await assertAssigneesEligible(req.body);
+    if (!elig.ok) return res.status(elig.status).json({ message: elig.message });
     const Model = getContentTasksModel();
     const doc = new Model({ ...req.body, createdAt: new Date() });
     await doc.save();
@@ -58,11 +61,19 @@ router.post('/content-tasks/bulk', authenticate, async (req, res) => {
     const skippedRows = [];
     const errors = [];
 
-    rows.forEach((row, idx) => {
+    for (let idx = 0; idx < rows.length; idx++) {
+      const row = rows[idx];
       const key = `${(row.client || '').toLowerCase()}|${(row.title || '').toLowerCase()}|${(row.deadline || '').slice(0, 10)}`;
       if (existingKeys.has(key)) {
         skippedRows.push({ row: idx + 1, reason: 'Duplicate (same client, title, deadline)' });
-        return;
+        continue;
+      }
+      if (row.assignedToId || row.assignedTo) {
+        const elig = await assertAssigneesEligible(row);
+        if (!elig.ok) {
+          errors.push({ row: idx + 1, reason: elig.message });
+          continue;
+        }
       }
       // CSV-injection guard
       const sanitize = v => typeof v === 'string' && /^[=+\-@]/.test(v) ? `'${v}` : v;
@@ -75,7 +86,7 @@ router.post('/content-tasks/bulk', authenticate, async (req, res) => {
         updatedAt: new Date(),
       });
       existingKeys.add(key); // prevent within-batch dups too
-    });
+    }
 
     let inserted = [];
     if (toInsert.length > 0) {
@@ -97,6 +108,8 @@ router.post('/content-tasks/bulk', authenticate, async (req, res) => {
 
 router.patch('/content-tasks/:id', authenticate, async (req, res) => {
   try {
+    const elig = await assertAssigneesEligible(req.body);
+    if (!elig.ok) return res.status(elig.status).json({ message: elig.message });
     const Model = getContentTasksModel();
     const doc = await Model.findByIdAndUpdate(req.params.id, { ...req.body, updatedAt: new Date() }, { new: true });
     if (!doc) return res.status(404).json({ message: 'Content task not found.' });

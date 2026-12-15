@@ -7,6 +7,7 @@ const {
 } = require('./biometric.models');
 const Employee = require('../employees/employee.model');
 const getGenericModel = require('../generic/generic.model');
+const { evaluateBiometricEligibilityForPunch } = require('../employees/employee.eligibility');
 
 const IST_OFFSET_MS = 330 * 60 * 1000; // Asia/Kolkata (+05:30)
 
@@ -478,7 +479,9 @@ async function processShadowMode({ deviceSerial, biometricUserIds }) {
   const affectedMonthLabels = affectedMonths.map(monthLabelFromYYYYMM).filter(Boolean);
 
   const empDocs = affectedEmpIds.length > 0
-    ? await Employee.find({ _id: { $in: affectedEmpIds } }).select('_id userId fullName employeeCode').lean()
+    ? await Employee.find({ _id: { $in: affectedEmpIds } })
+        .select('_id userId fullName employeeCode status isArchived supersededByEmployeeId joiningDate deactivatedAt employmentHistory createdAt archivedAt')
+        .lean()
     : [];
   const empById = new Map(empDocs.map((e) => [e._id.toString(), e]));
   const affectedUserIds = empDocs.map((e) => e.userId ? e.userId.toString() : '').filter(Boolean);
@@ -620,10 +623,42 @@ async function processShadowMode({ deviceSerial, biometricUserIds }) {
     );
     shadowDaysUpdated++;
 
-    // Phase 3G: Official live attendance generation ONLY when enabled and strictly >= IST activation cutoff
+    // Phase 3G: Official live attendance generation ONLY when enabled, >= IST activation cutoff,
+    // AND employee identity/employment period is verified eligible at each punch timestamp.
     if (liveAttendanceEnabled && hasValidCutoff) {
       const cutoffMs = cutoffUtc.getTime();
-      const livePunches = dayPunches.filter((p) => new Date(p.punchTimeUtc).getTime() >= cutoffMs);
+      const postCutoffPunches = dayPunches.filter((p) => new Date(p.punchTimeUtc).getTime() >= cutoffMs);
+      const livePunches = [];
+      const ineligiblePunches = [];
+      for (const p of postCutoffPunches) {
+        const elig = evaluateBiometricEligibilityForPunch(empDoc, p.punchTimeUtc);
+        if (elig.eligible) {
+          livePunches.push(p);
+        } else {
+          ineligiblePunches.push({ punch: p, reason: elig.quarantineReason });
+        }
+      }
+
+      if (ineligiblePunches.length > 0) {
+        await RawBiometricPunch.bulkWrite(
+          ineligiblePunches.map(({ punch, reason }) => ({
+            updateOne: {
+              filter: { _id: punch._id },
+              update: {
+                $set: {
+                  processingStatus: 'QUARANTINED_OWNERSHIP',
+                  ownershipVerified: false,
+                  quarantineReason: String(reason || 'Ineligible or missing employee identity').slice(0, 300),
+                  processingNote: 'Held from official attendance — employee missing/inactive/ineligible',
+                  processedAt: new Date(),
+                },
+              },
+            },
+          })),
+          { ordered: false }
+        );
+      }
+
       if (livePunches.length > 0) {
         const isProtectedExisting = Boolean(
           existingAtt &&

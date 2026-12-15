@@ -3,6 +3,16 @@ const router = express.Router({ mergeParams: true });
 const genericController = require('./generic.controller');
 const { authenticate } = require('../../middleware/auth');
 const auditLog = require('../../middleware/auditLogger');
+const { assertAssigneesEligible } = require('../employees/employee.eligibility');
+
+const ASSIGNMENT_CHECK_COLLECTIONS = new Set(['lenstalk_ops_tasks_v1', 'lenstalk_shoots_v1', 'content_tasks']);
+async function operationalAssignmentGuard(req, res, next) {
+  if (!['POST', 'PATCH', 'PUT'].includes(req.method)) return next();
+  if (!ASSIGNMENT_CHECK_COLLECTIONS.has(req.params.module)) return next();
+  const elig = await assertAssigneesEligible(req.body);
+  if (!elig.ok) return res.status(elig.status).json({ message: elig.message });
+  return next();
+}
 
 // H-4 FIX: Collection-level role allowlist.
 // Defines which roles can access which collections.
@@ -176,9 +186,9 @@ function conditionalAudit(req, res, next) {
 // making COLLECTION_ACCESS[undefined] = undefined → 403 for every non-admin user.
 router.get('/:module',         collectionRoleCheck, genericController.getAll);
 router.get('/:module/:id',     collectionRoleCheck, genericController.getById);
-router.post('/:module',        collectionRoleCheck, conditionalAudit, genericController.create);
+router.post('/:module',        collectionRoleCheck, operationalAssignmentGuard, conditionalAudit, genericController.create);
 router.put('/:module/replace', collectionRoleCheck, conditionalAudit, genericController.replaceCollection);
-router.patch('/:module/:id',   collectionRoleCheck, conditionalAudit, genericController.update);
+router.patch('/:module/:id',   collectionRoleCheck, operationalAssignmentGuard, conditionalAudit, genericController.update);
 router.delete('/:module/:id',  collectionRoleCheck, conditionalAudit, genericController.remove);
 
 module.exports = router;

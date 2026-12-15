@@ -1,6 +1,7 @@
 const jwt = require('jsonwebtoken');
 const config = require('../../config');
 const User = require('../users/user.model');
+const Employee = require('../employees/employee.model');
 const auditLog = require('../../middleware/auditLogger');
 
 // HIGH-2: In-memory rate limiting to prevent credential brute-forcing per loginId
@@ -54,22 +55,43 @@ const login = async (req, res) => {
       });
     }
 
-    let user = await User.findOne({
+    const candidates = await User.find({
       $or: [
-        { loginId: { $in: [rawLoginId, normalizedLoginId] } },  // e.g. ashish_kumar
-        { email: normalizedLoginId },                            // e.g. ashish@lenstalk.com
-        { employeeCode: { $in: [rawLoginId, rawLoginId.toUpperCase(), rawLoginId.toLowerCase()] } }, // e.g. LM-EMP-0017
+        { loginId: { $in: [rawLoginId, normalizedLoginId] } },
+        { email: normalizedLoginId },
+        { employeeCode: { $in: [rawLoginId, rawLoginId.toUpperCase(), rawLoginId.toLowerCase()] } },
       ],
-      // isActive must be true OR not set at all (backward-compat for legacy users)
       isActive: { $ne: false },
+      suspensionLock: { $ne: true },
       status: { $nin: ['inactive', 'suspended'] },
     });
 
+    if (candidates.length > 1) {
+      auditLog.write({
+        action: 'AUTH_AMBIGUOUS_LOGIN_BLOCKED',
+        actor: rawLoginId,
+        details: `Blocked login for ambiguous identifier matching ${candidates.length} accounts`,
+        module: 'Auth',
+        ip: req.ip || req.headers['x-forwarded-for'] || '—',
+      });
+      return res.status(401).json({ message: 'Invalid credentials.' });
+    }
 
+    const user = candidates[0] || null;
 
     if (!user) {
       recordFailedAttempt(attemptKey);
       return res.status(401).json({ message: 'Invalid credentials.' });
+    }
+
+    if (user.primaryRole !== 'super_admin' && user.linkedEmployeeId) {
+      const emp = await Employee.findById(user.linkedEmployeeId)
+        .select('status isArchived supersededByEmployeeId')
+        .lean();
+      if (!emp || emp.status !== 'active' || emp.isArchived === true || emp.supersededByEmployeeId) {
+        recordFailedAttempt(attemptKey);
+        return res.status(401).json({ message: 'Employee account is currently inactive.' });
+      }
     }
 
     const isMatch = await user.comparePassword(password);
@@ -85,9 +107,9 @@ const login = async (req, res) => {
     user.lastLoginAt = new Date();
     await user.save({ validateModifiedOnly: true });
 
-    // Generate JWT
+    // Generate JWT stamped with tokenVersion (tv) for session revocation
     const token = jwt.sign(
-      { userId: user._id, role: user.primaryRole },
+      { userId: user._id, role: user.primaryRole, tv: Number(user.tokenVersion || 0) },
       config.jwtSecret,
       { expiresIn: config.jwtExpiresIn }
     );

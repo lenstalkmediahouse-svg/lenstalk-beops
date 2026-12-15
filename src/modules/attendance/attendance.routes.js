@@ -1,10 +1,16 @@
 const express = require('express');
 const router = express.Router();
+const mongoose = require('mongoose');
 const { authenticate, restrictTo } = require('../../middleware/auth');
 const auditLog = require('../../middleware/auditLogger');
 const getModel = require('../generic/generic.model');
 const Employee = require('../employees/employee.model');
 const { BiometricConfigSettings } = require('../biometric/biometric.models');
+const {
+  isCanonicalActiveEmployee,
+  resolveAndValidateActiveEmployee,
+  buildVerifiedPersonalFilter,
+} = require('../employees/employee.eligibility');
 
 const Att = () => getModel('attendance_records');
 
@@ -65,11 +71,13 @@ router.get('/', async (req, res) => {
     const isPersonalScope = req.query.scope === 'personal';
 
     if (isPersonalScope) {
-      filter.userId = req.user._id.toString();
+      const { filter: ownFilter } = await buildVerifiedPersonalFilter(req.user);
+      Object.assign(filter, ownFilter);
     } else if (req.query.userId && isAdminRole) {
       filter.userId = req.query.userId;
     } else if (!isAdminRole) {
-      filter.userId = req.user._id.toString();
+      const { filter: ownFilter } = await buildVerifiedPersonalFilter(req.user);
+      Object.assign(filter, ownFilter);
     }
 
     const records = await Model.find(filter).sort({ date: -1 });
@@ -149,13 +157,17 @@ router.post('/', authenticate, async (req, res) => {
       return res.status(201).json(doc);
     }
 
-    // Manager path (HR / Admin / Super Admin)
+    // Manager path (HR / Super Admin)
     const providedEmpId = req.body.employeeId || req.user.linkedEmployeeId || null;
     let targetUserId = req.user._id.toString();
     let empData = null;
 
     if (providedEmpId) {
-      empData = await Employee.findById(providedEmpId).lean();
+      const check = await resolveAndValidateActiveEmployee({ employeeId: providedEmpId });
+      if (!check.ok) {
+        return res.status(check.status).json({ message: check.message });
+      }
+      empData = check.employee;
       if (empData && empData.userId) {
         targetUserId = empData.userId.toString();
       }
@@ -430,18 +442,22 @@ router.post('/auto-mark-absents', authenticate, restrictTo(...ATTENDANCE_MANAGER
     const existing = await Model.find({ date: { $regex: `^${date}` }, isArchived: { $ne: true } });
     const existingIds = new Set(existing.map(r => r.employeeId?.toString()));
 
+    const requestedIds = employees.map((e) => e?._id).filter((id) => id && mongoose.isValidObjectId(id));
+    const empDocs = requestedIds.length > 0 ? await Employee.find({ _id: { $in: requestedIds } }).lean() : [];
+    const empById = new Map(empDocs.map((e) => [e._id.toString(), e]));
+
     const created = [];
     for (const emp of employees) {
+      const empData = emp?._id ? empById.get(emp._id.toString()) : null;
+      if (!isCanonicalActiveEmployee(empData)) continue; // Never auto-mark inactive/terminated/archived/superseded staff absent
       if (!existingIds.has(emp._id?.toString())) {
-        let targetUserId = null;
-        const empData = await Employee.findById(emp._id);
-        if (empData && empData.userId) targetUserId = empData.userId.toString();
+        const targetUserId = empData.userId ? empData.userId.toString() : null;
 
         const doc = new Model({
           userId: targetUserId,
-          employeeId: emp._id,
-          employeeName: emp.fullName || emp.name,
-          employeeCode: emp.employeeCode || '',
+          employeeId: empData._id,
+          employeeName: empData.fullName || emp.fullName || emp.name,
+          employeeCode: empData.employeeCode || emp.employeeCode || '',
           date,
           month: String(date).slice(0, 7),
           status: 'absent',

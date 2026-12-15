@@ -831,11 +831,26 @@ exports.getSalesTeam = async (req, res) => {
       return res.status(403).json({ message: 'Access denied.' });
     }
     const User = require('../users/user.model');
+    const { isCanonicalActiveEmployee } = require('../employees/employee.eligibility');
     const team = await User.find({
       primaryRole: { $in: ['sales_executive', 'telecaller', 'sales_head'] },
       isActive: true,
-    }).select('name loginId primaryRole employeeCode');
-    res.json(team);
+      status: 'active',
+      suspensionLock: { $ne: true },
+    })
+      .populate('linkedEmployeeId', 'status isArchived supersededByEmployeeId')
+      .select('name loginId primaryRole employeeCode linkedEmployeeId');
+
+    const eligibleTeam = team
+      .filter((u) => !u.linkedEmployeeId || isCanonicalActiveEmployee(u.linkedEmployeeId))
+      .map((u) => ({
+        _id: u._id,
+        name: u.name,
+        loginId: u.loginId,
+        primaryRole: u.primaryRole,
+        employeeCode: u.employeeCode,
+      }));
+    res.json(eligibleTeam);
   } catch (err) {
     console.error('[Sales] getSalesTeam error:', err);
     res.status(500).json({ message: 'Server error.' });

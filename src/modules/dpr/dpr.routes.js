@@ -5,6 +5,10 @@ const getModel = require('../generic/generic.model');
 const auditLog = require('../../middleware/auditLogger');
 
 const DPR = () => getModel('dpr_entries');
+const {
+  resolveAndValidateActiveEmployee,
+  buildVerifiedPersonalFilter,
+} = require('../employees/employee.eligibility');
 
 router.use(authenticate);
 
@@ -27,8 +31,8 @@ router.get('/', async (req, res) => {
     const isPrivilegedRole = ['super_admin', 'admin', 'hr', 'operations_head'].includes(req.user.primaryRole);
 
     if (isPersonalScope || !isPrivilegedRole) {
-      // Always scope to the logged-in user's own records
-      filter.userId = req.user._id.toString();
+      const { filter: ownFilter } = await buildVerifiedPersonalFilter(req.user);
+      Object.assign(filter, ownFilter);
     }
     // Privileged roles without scope=personal get all records (HR panel view)
 
@@ -47,13 +51,15 @@ router.post('/', async (req, res) => {
     let submitter = req.user.name;
 
     if (providedEmpId && providedEmpId !== req.user.linkedEmployeeId?.toString() && providedEmpId !== req.user._id.toString()) {
-      // HR/Admin submitting on behalf of someone
-      const Employee = require('../employees/employee.model');
-      const empData = await Employee.findById(providedEmpId);
+      const check = await resolveAndValidateActiveEmployee({ employeeId: providedEmpId });
+      if (!check.ok) {
+        return res.status(check.status).json({ message: check.message });
+      }
+      const empData = check.employee;
       if (empData && empData.userId) {
         targetUserId = empData.userId.toString();
       }
-      submitter = `${req.user.name} (HR)`; // Add label as requested
+      submitter = `${req.user.name} (HR)`;
     }
 
     const doc = new Model({ ...req.body, userId: targetUserId, submittedBy: submitter, submittedAt: new Date() });

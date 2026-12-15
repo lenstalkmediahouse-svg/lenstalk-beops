@@ -7,6 +7,10 @@ const auditLog = require('../../middleware/auditLogger');
 const Leaves = () => getModel('leave_requests');
 const Employee = require('../employees/employee.model');
 const User = require('../users/user.model');
+const {
+  resolveAndValidateActiveEmployee,
+  buildVerifiedPersonalFilter,
+} = require('../employees/employee.eligibility');
 
 router.use(authenticate);
 
@@ -23,14 +27,13 @@ router.get('/', async (req, res) => {
     const isPrivilegedRole = ['super_admin', 'admin', 'hr', 'operations_head'].includes(req.user.primaryRole);
 
     if (isPersonalScope) {
-      // Always scope to the logged-in user's own records
-      filter.userId = req.user._id.toString();
+      const { filter: ownFilter } = await buildVerifiedPersonalFilter(req.user);
+      Object.assign(filter, ownFilter);
     } else if (req.query.userId && ['super_admin', 'admin', 'hr'].includes(req.user.primaryRole)) {
-      // Allow admin/HR to view a specific employee's leaves via userId param
       filter.userId = req.query.userId;
     } else if (!isPrivilegedRole) {
-      // Employees only see their own leaves
-      filter.userId = req.user._id.toString();
+      const { filter: ownFilter } = await buildVerifiedPersonalFilter(req.user);
+      Object.assign(filter, ownFilter);
     }
     // Privileged roles without scope=personal get all records (HR panel view)
 
@@ -50,16 +53,17 @@ router.post('/', async (req, res) => {
 
     // If HR is creating leave on behalf of an employee (employeeId provided)
     if (isHR && req.body.employeeId) {
-      // Lookup the linked User for this employee
-      const emp = await Employee.findById(req.body.employeeId);
+      const check = await resolveAndValidateActiveEmployee({ employeeId: req.body.employeeId });
+      if (!check.ok) {
+        return res.status(check.status).json({ message: check.message });
+      }
+      const emp = check.employee;
       if (emp && emp.userId) {
         targetUserId = emp.userId.toString();
       } else {
-        // Fallback: find User by linkedEmployeeId
         const linkedUser = await User.findOne({ linkedEmployeeId: req.body.employeeId });
         if (linkedUser) targetUserId = linkedUser._id.toString();
       }
-      // HR-applied leave = auto approved
       targetStatus = 'approved';
       hrNote = `Applied by HR (${req.user.name}) on behalf of employee.`;
     }

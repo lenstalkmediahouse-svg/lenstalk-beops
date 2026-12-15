@@ -22,6 +22,11 @@ const userSchema = new mongoose.Schema(
     assignedBrands: [{ type: String }],                 // SMM: brands/clients this user can manage
     status: { type: String, enum: ['active', 'inactive', 'suspended'], default: 'active' },
     isActive: { type: Boolean, default: true },
+    tokenVersion: { type: Number, default: 0 },
+    forceLogoutAt: { type: Date, default: null },
+    deactivatedByRole: { type: String, default: '' },
+    suspensionLock: { type: Boolean, default: false },
+    suspensionReason: { type: String, default: '' },
     lastLoginAt: { type: Date },
     createdBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
     updatedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },

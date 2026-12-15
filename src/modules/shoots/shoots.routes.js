@@ -5,6 +5,7 @@ const getModel = require('../generic/generic.model');
 
 // H-1 FIX: Use lenstalk_shoots_v1 to match frontend ShootsPage collection
 const Shoots = () => getModel('lenstalk_shoots_v1');
+const { assertAssigneesEligible } = require('../employees/employee.eligibility');
 
 router.use(authenticate);
 
@@ -41,6 +42,8 @@ router.get('/:id', async (req, res) => {
 
 router.post('/', restrictTo('super_admin', 'admin', 'operations_head', 'hr'), async (req, res) => {
   try {
+    const elig = await assertAssigneesEligible(req.body);
+    if (!elig.ok) return res.status(elig.status).json({ message: elig.message });
     const Model = Shoots();
     const doc = new Model({ ...req.body, createdBy: req.user._id });
     await doc.save();
@@ -50,6 +53,8 @@ router.post('/', restrictTo('super_admin', 'admin', 'operations_head', 'hr'), as
 
 router.patch('/:id', authenticate, async (req, res) => {
   try {
+    const elig = await assertAssigneesEligible(req.body);
+    if (!elig.ok) return res.status(elig.status).json({ message: elig.message });
     const Model = Shoots();
     const doc = await Model.findByIdAndUpdate(req.params.id, req.body, { new: true });
     if (!doc) return res.status(404).json({ message: 'Shoot not found.' });

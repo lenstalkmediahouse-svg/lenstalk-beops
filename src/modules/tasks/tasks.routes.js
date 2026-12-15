@@ -5,6 +5,7 @@ const getModel = require('../generic/generic.model');
 const auditLog = require('../../middleware/auditLogger');
 
 const Tasks = () => getModel('content_tasks');
+const { assertAssigneesEligible } = require('../employees/employee.eligibility');
 
 router.use(authenticate);
 
@@ -31,6 +32,8 @@ router.get('/', async (req, res) => {
 
 router.post('/', async (req, res) => {
   try {
+    const elig = await assertAssigneesEligible(req.body);
+    if (!elig.ok) return res.status(elig.status).json({ message: elig.message });
     const Model = Tasks();
     const doc = new Model({ ...req.body, createdBy: req.user._id, workflowStatus: req.body.workflowStatus || 'draft' });
     await doc.save();
@@ -43,6 +46,8 @@ router.post('/', async (req, res) => {
 // role-restricted endpoints to prevent privilege escalation.
 router.patch('/:id', authenticate, async (req, res) => {
   try {
+    const elig = await assertAssigneesEligible(req.body);
+    if (!elig.ok) return res.status(elig.status).json({ message: elig.message });
     const Model = Tasks();
     const isPrivileged = ['super_admin', 'admin', 'operations_head'].includes(req.user.primaryRole);
 
