@@ -722,6 +722,155 @@ async function getAttendanceReportData({ fromDate, toDate, employeeId = 'all' })
   };
 }
 
+/**
+ * Date-wise Monthly HR Attendance Overview (supports All Employees or Individual Employee).
+ * Includes actual records, eligible working days without punches (up to todayIst as Not Marked),
+ * approved leaves, and holidays/weekly offs. Never marks future dates absent.
+ */
+async function getMonthlyAttendanceOverview({ month: monthInput, employeeId = 'all' } = {}) {
+  const istNow = getIstParts(new Date());
+  const monthStr = /^\d{4}-\d{2}$/.test(String(monthInput || '')) ? String(monthInput) : istNow.monthStr;
+  const [yr, mo] = monthStr.split('-').map(Number);
+  const lastDayOfMonth = new Date(Date.UTC(yr, mo, 0)).getUTCDate();
+  const fromDate = `${monthStr}-01`;
+  const toDate = `${monthStr}-${String(lastDayOfMonth).padStart(2, '0')}`;
+  const dates = enumerateDateRange(fromDate, toDate, 31);
+
+  const Att = getModel('attendance_records');
+  const Leaves = getModel('leave_requests');
+  const Holidays = getModel('lenstalk_holidays_v1');
+
+  const [agentStatus, allEmps, records, approvedLeaves, holidays] = await Promise.all([
+    getBiometricAgentBannerStatus(),
+    Employee.find({ supersededByEmployeeId: null }).sort({ employeeCode: 1, fullName: 1 }).lean(),
+    Att.find({ date: { $gte: fromDate, $lte: toDate }, isArchived: { $ne: true } }).lean(),
+    Leaves.find({ status: 'approved', isArchived: { $ne: true } }).lean(),
+    Holidays.find({ date: { $gte: fromDate, $lte: toDate }, isArchived: { $ne: true } }).lean(),
+  ]);
+
+  const holidayMap = new Map(holidays.map((h) => [h.date, h]));
+  const recordEmpIds = new Set(records.map((r) => String(r.employeeId || '')));
+  const recordUserIds = new Set(records.map((r) => String(r.userId || '')));
+  const selectableEmployees = allEmps.filter((e) =>
+    doesEmployeeOverlapRange(e, fromDate, toDate) ||
+    recordEmpIds.has(String(e._id)) ||
+    (e.userId && recordUserIds.has(String(e.userId)))
+  );
+
+  const targetEmployees = employeeId && employeeId !== 'all'
+    ? selectableEmployees.filter((e) => String(e._id) === String(employeeId))
+    : selectableEmployees;
+
+  const rows = [];
+  let totalWorkingMinutes = 0;
+
+  for (const emp of targetEmployees) {
+    const empIdStr = String(emp._id);
+    const userIdStr = emp.userId ? String(emp.userId) : '';
+    const empRecords = records.filter((r) =>
+      String(r.employeeId || '') === empIdStr ||
+      (userIdStr && (String(r.userId || '') === userIdStr || String(r.employeeId || '') === userIdStr))
+    );
+    const recByDate = new Map(empRecords.map((r) => [String(r.date).slice(0, 10), r]));
+
+    for (const dStr of dates) {
+      if (!didEmployeeJoinOnOrBefore(emp, dStr)) continue;
+      const rec = recByDate.get(dStr) || null;
+      const isFuture = dStr > istNow.dateStr;
+
+      if (!rec && emp.status !== 'active') {
+        const exitDate = emp.deactivatedAt || emp.archivedAt;
+        if (!exitDate || getIstParts(exitDate).dateStr < dStr) continue;
+      }
+
+      const dayObj = new Date(`${dStr}T06:00:00Z`);
+      const isSunday = dayObj.getUTCDay() === 0;
+      const holiday = holidayMap.get(dStr) || null;
+      const leave = approvedLeaves.find((l) => isApprovedLeaveCoveringDate(l, emp, dStr)) || null;
+
+      // On future dates (> todayIst), only show records if explicitly entered, approved leaves, or holidays; skip empty future working days & never mark future absent
+      if (isFuture && !rec && !leave && !holiday) continue;
+
+      if (rec) {
+        const durMins = computeDurationMinutes(rec.checkInAt, rec.checkOutAt, rec.elapsedMinutes);
+        totalWorkingMinutes += durMins;
+        const disp = resolveDisplayStatus(rec, { todayIst: istNow.dateStr, approvedLeave: leave, holiday, isSunday });
+        rows.push({
+          ...rec,
+          employeeId: empIdStr,
+          employeeCode: rec.employeeCode || emp.employeeCode || '',
+          employeeName: rec.employeeName || rec.employee || emp.fullName || '',
+          durationMinutes: durMins,
+          durationLabel: rec.durationLabel && rec.durationLabel !== '—' ? rec.durationLabel : (rec.checkInAt && !rec.checkOutAt ? (dStr === istNow.dateStr ? 'Ongoing' : '—') : formatDurationLabel(durMins)),
+          displayStatus: disp.displayStatus,
+          displayLabel: disp.displayLabel,
+          isVirtual: false,
+        });
+      } else {
+        const disp = resolveDisplayStatus(null, { todayIst: istNow.dateStr, approvedLeave: leave, holiday, isSunday });
+        rows.push({
+          _id: `virtual_${empIdStr}_${dStr}`,
+          isVirtual: true,
+          employeeId: empIdStr,
+          userId: userIdStr,
+          employeeCode: emp.employeeCode || '',
+          employeeName: emp.fullName || '',
+          roleTitle: emp.roleTitle || '',
+          department: emp.department || '',
+          date: dStr,
+          month: monthStr,
+          checkInAt: '',
+          checkOutAt: '',
+          durationMinutes: 0,
+          durationLabel: '—',
+          status: disp.displayStatus === 'not_marked' ? 'not_marked' : (disp.displayStatus === 'holiday' ? 'holiday' : disp.displayStatus),
+          source: disp.displayStatus === 'not_marked' ? 'pending' : 'calendar',
+          displayStatus: disp.displayStatus,
+          displayLabel: disp.displayLabel,
+          remarks: leave ? `Approved leave (${leave.leaveType || 'Leave'})` : (holiday ? `Holiday: ${holiday.name}` : (isSunday ? 'Sunday Weekly Off' : '')),
+        });
+      }
+    }
+  }
+
+  // Sort newest date first, then employeeCode ascending
+  rows.sort((a, b) => {
+    const dc = String(b.date || '').localeCompare(String(a.date || ''));
+    if (dc !== 0) return dc;
+    return String(a.employeeCode || a.employeeName || '').localeCompare(String(b.employeeCode || b.employeeName || ''));
+  });
+
+  const summary = {
+    present: rows.filter((r) => ['present', 'late'].includes(r.displayStatus)).length,
+    checkedIn: rows.filter((r) => r.displayStatus === 'checked_in').length,
+    halfDay: rows.filter((r) => r.displayStatus === 'half_day').length,
+    absent: rows.filter((r) => r.displayStatus === 'absent').length,
+    leave: rows.filter((r) => r.displayStatus === 'leave').length,
+    holidayOrOff: rows.filter((r) => ['holiday', 'weekly_off'].includes(r.displayStatus)).length,
+    hrReview: rows.filter((r) => ['hr_review_required', 'missing_checkout'].includes(r.displayStatus)).length,
+    notMarked: rows.filter((r) => r.displayStatus === 'not_marked').length,
+    totalWorkingMinutes,
+    totalWorkingHoursLabel: formatDurationLabel(totalWorkingMinutes),
+  };
+
+  return {
+    month: monthStr,
+    fromDate,
+    toDate,
+    todayIst: istNow.dateStr,
+    agentStatus,
+    selectableEmployees: selectableEmployees.map((e) => ({
+      _id: String(e._id),
+      employeeCode: e.employeeCode || '',
+      fullName: e.fullName || '',
+      designation: e.roleTitle || '',
+      status: e.status || 'active',
+    })),
+    summary,
+    rows,
+  };
+}
+
 module.exports = {
   getIstParts,
   ensureAutoAbsentConfig,
@@ -729,5 +878,6 @@ module.exports = {
   runScheduledAutoAbsentCheck,
   getBiometricAgentBannerStatus,
   getDailyAttendanceOverview,
+  getMonthlyAttendanceOverview,
   getAttendanceReportData,
 };

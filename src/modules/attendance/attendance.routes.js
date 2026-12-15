@@ -14,6 +14,7 @@ const {
 const {
   runAutoMarkAbsentsForDate,
   getDailyAttendanceOverview,
+  getMonthlyAttendanceOverview,
   getAttendanceReportData,
 } = require('./attendance.automation');
 
@@ -100,6 +101,24 @@ router.get('/daily-overview', async (req, res) => {
       return res.status(403).json({ message: 'Forbidden: Attendance overview is restricted to HR/Admin/Operations Head.' });
     }
     const overview = await getDailyAttendanceOverview(req.query.date);
+    res.json(overview);
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
+});
+
+/**
+ * GET /api/attendance/monthly-overview?month=YYYY-MM&employeeId=all|<id>
+ */
+router.get('/monthly-overview', async (req, res) => {
+  try {
+    if (!ATTENDANCE_READ_ALL_ROLES.includes(req.user.primaryRole)) {
+      return res.status(403).json({ message: 'Forbidden: Attendance overview is restricted to HR/Admin/Operations Head.' });
+    }
+    const overview = await getMonthlyAttendanceOverview({
+      month: req.query.month,
+      employeeId: req.query.employeeId || 'all',
+    });
     res.json(overview);
   } catch (err) {
     res.status(500).json({ message: err.message });
