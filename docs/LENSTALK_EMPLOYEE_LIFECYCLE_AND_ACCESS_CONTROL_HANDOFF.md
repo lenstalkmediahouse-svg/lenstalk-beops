@@ -164,3 +164,26 @@ Never run `mongorestore --drop` against `lenstalk_os` after deployment, as that 
 - **Browser & Live Verification (`2026-12-15`):**
   - Verified in headless Google Chrome CDP (`consoleErrorsCount: 0`) across `Individual Employee → By Month` (`2` pages, `9h 15m`), `All Employees → By Month` (`5` pages), and `Historical Employee → Custom Date Range` (`1` page, `5h 0m`) with actual downloaded `.pdf` stream text verified.
   - Live `https://ops.lenstalkmedia.com/` (`200`), `monthlyOverviewStatus: 200` (`135` rows, `423h 21m`), `reportDataStatus: 200` (`21` employee reports), biometric live (`shadowModeOnly: false`, `biometricAttendanceEnabled: true`, agent online).
+
+---
+
+## 8. Global Active Employee Filter Cleanup & Live Synchronization (`2026-12-15`)
+
+- **Backend Commit:** `493213c` (`main` — `lenstalk-beops`)
+- **Frontend Commit:** `1741987` (`main` — `lenstalk_ops`, bundle `assets/index-C8vFc6_r.js`)
+- **VPS Backup Directory:** `/root/backups/pre-global-active-filter-20261215_115210/`
+
+### 8.1 Canonical Active-Only Filtering Across Backend Modules
+- **`attendance.automation.js`:** Restricted `getDailyAttendanceOverview`, `getMonthlyAttendanceOverview`, and `getAttendanceReportData` (`selectableEmployees`, `All Employees` view, and `Individual`/`All Employees` PDF report queries) strictly to canonical active employees (`status: 'active'`, `isArchived: { $ne: true }`, `supersededByEmployeeId: null` checked via `isCanonicalActiveEmployee`). Direct queries for an inactive employee return empty `reports: []` / `rows: []` while preserving all historical `attendance_records` documents intact in MongoDB.
+- **`sales.controller.js`:** Hardened `getSalesTeam` (checking both `linkedEmployeeId` and fallback `employeeCode`) and added `assertEligibleSalesAssignee` across `createLead`, `updateLead`, and `bulkAssignCategory` so inactive/suspended/archived employees cannot be selected or newly assigned to sales leads.
+- **`performance.routes.js` & `generic.routes.js` / `employee.eligibility.js`:** Restricted `POST /api/performance` strictly to canonical active employees (`isCanonicalActiveEmployee`), added `checkedOutTo` to `assertAssigneesEligible`, and added `lenstalk_equipment_v1` and `lenstalk_hr_documents_v1` to `ASSIGNMENT_CHECK_COLLECTIONS` (preserving pure Archive Vault `isArchived` toggles).
+
+### 8.2 Global Frontend Filtering & Live Deactivate/Reactivate Sync
+- **`AppContext.jsx` & `Header.jsx`:** Switched global `AppContext` employee fetches to `employeeAPI.getAll({ context: 'directory_active' })` and auto-cleared `adminEmployeeView` if a viewed employee becomes inactive.
+- **Module Selectors & Auto-Clear Effects:** Updated `AttendancePage.jsx`, `SalaryPage.jsx` (keeping regular Monthly Ledger dropdown active-only while isolating separated staff inside `Pending Settlement`), `PerformancePage.jsx`, `LeavesPage.jsx`, `DPRPage.jsx`, `DocumentsPage.jsx`, `BiometricManagementPage.jsx`, `TaskAssignmentPage.jsx`, `ContentPlannerPage.jsx`, `ShootsPage.jsx`, `EquipmentPage.jsx`, `SalesPage.jsx`, `SalesReportPage.jsx`, and employee workspace admin filters (`employee/AttendancePage.jsx`, `employee/LeavePage.jsx`, `employee/MyShootsPage.jsx`) to consume active-only employee lists, refresh on `useAutoSync`, and auto-clear any selected or form-bound employee if deactivated live.
+
+### 8.3 Automated & Production Verification (`2026-12-15`)
+- **All 6 Backend Suites Passed (`exit code 0`):** `test_attendance_automation_and_ui.js`, `test_employee_lifecycle.js`, `test_phase3c_biometric_backend.js`, `test_phase3e_filo_and_sync.js`, `test_phase3f1_employee_lifecycle.js`, and `test_phase3g_live_attendance.js`.
+- **Headless Chrome CDP & PDF Verification (`consoleErrorsCount: 0`):** Verified `Individual_By_Month` (`96,985` bytes, `2` pages), `All_Employees_By_Month` (`146,326` bytes, `4` pages, active-only), `Active_Custom_Range` (`77,044` bytes, `1` page), `Pending Settlement (1)` isolation vs regular Monthly Ledger, Performance dropdown active-only exclusion, and live API deactivation auto-clearing `Aarav Patel` back to `'all'` followed by automatic restoration upon reactivation.
+- **Live Production (`https://ops.lenstalkmedia.com`):** `OPS_FE=200`, `STAGING=503`, `PUBLIC=200`, `/api/health` (`databaseReadyState: 1`), `directoryActiveCount: 9` (`0` non-active leaks across daily overview, monthly selectable/rows, and PDF report selectable), `pendingSettlementCandidates: 12`, live biometric `shadowModeOnly: false`, `biometricAttendanceEnabled: true`, `CONNECTED` agent heartbeat, and historical counts preserved (`employees: 22`, `attendance_records: 1,059`, `salary_slips: 52`).
+
