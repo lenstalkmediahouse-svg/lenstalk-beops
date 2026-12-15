@@ -57,6 +57,14 @@ const startServer = async () => {
       } catch (err) {
         console.warn(`⚠️ Backup cron scheduling failed: ${err.message}`);
       }
+
+      // Start daily 7:00 PM IST auto-absent & missed-job recovery cron.
+      try {
+        const { startAttendanceCron } = require('./cron/attendanceCron');
+        startAttendanceCron();
+      } catch (err) {
+        console.warn(`⚠️ Attendance cron scheduling failed: ${err.message}`);
+      }
     }
   } catch (err) {
     // Log the error but do NOT exit — the 503 middleware in app.js

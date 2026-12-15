@@ -320,6 +320,15 @@ const biometricConfigSettingsSchema = new mongoose.Schema(
     heartbeatIntervalSeconds: { type: Number, default: 15 },
     dashboardRefreshSeconds: { type: Number, default: 15 },
     timezone: { type: String, default: 'Asia/Kolkata' },
+    // Automatic 7 PM IST Absent Marking & Missed-Run Recovery
+    autoAbsentEnabled: { type: Boolean, default: true },
+    autoAbsentCutoffHourIst: { type: Number, default: 19 },
+    autoAbsentCutoffMinuteIst: { type: Number, default: 0 },
+    autoAbsentActivationDateIst: { type: String, default: '' },
+    autoAbsentCompletedDates: [{ type: String }],
+    autoAbsentLastRunAt: { type: Date, default: null },
+    autoAbsentLastTrigger: { type: String, default: '' },
+    autoAbsentLastSummary: { type: mongoose.Schema.Types.Mixed, default: null },
     updatedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
   },
   { timestamps: true }

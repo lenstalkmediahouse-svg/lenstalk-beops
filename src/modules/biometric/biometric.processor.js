@@ -7,6 +7,7 @@ const {
 } = require('./biometric.models');
 const Employee = require('../employees/employee.model');
 const getGenericModel = require('../generic/generic.model');
+const auditLog = require('../../middleware/auditLogger');
 const { evaluateBiometricEligibilityForPunch } = require('../employees/employee.eligibility');
 
 const IST_OFFSET_MS = 330 * 60 * 1000; // Asia/Kolkata (+05:30)
@@ -660,13 +661,46 @@ async function processShadowMode({ deviceSerial, biometricUserIds }) {
       }
 
       if (livePunches.length > 0) {
-        const isProtectedExisting = Boolean(
+        const isAutoAbsentSystem = Boolean(
           existingAtt &&
-          (existingAtt.isManualOverride === true ||
-            ['hr_correction', 'manual', 'self_checkin', 'auto_absent'].includes(existingAtt.source) ||
-            existingAtt.isFinalized === true)
+          existingAtt.source === 'auto_absent' &&
+          existingAtt.isManualOverride !== true &&
+          existingAtt.isFinalized !== true
         );
-        if (!isProtectedExisting) {
+        const isProtectedExisting = Boolean(
+          finalizedSalarySlip ||
+          (existingAtt &&
+            !isAutoAbsentSystem &&
+            (existingAtt.isManualOverride === true ||
+              ['hr_correction', 'manual', 'self_checkin'].includes(existingAtt.source) ||
+              existingAtt.isFinalized === true))
+        );
+
+        if (isProtectedExisting) {
+          const conflictReason = finalizedSalarySlip
+            ? 'Biometric punch conflict: finalized payroll protects attendance — HR review required'
+            : 'Biometric punch conflict: HR manual correction or finalized attendance exists — HR review required';
+          await BiometricShadowDaily.updateOne(
+            { _id: shadowDoc._id },
+            {
+              $set: {
+                requiresHrReview: true,
+                wouldConflictWithManualOverride: true,
+              },
+              $addToSet: { reviewReasons: conflictReason },
+            }
+          );
+          await RawBiometricPunch.updateMany(
+            { _id: { $in: livePunches.map((x) => x._id) } },
+            {
+              $set: {
+                shadowDayId: shadowDoc ? shadowDoc._id : null,
+                processedAt: new Date(),
+                processingNote: conflictReason,
+              },
+            }
+          );
+        } else {
           const liveFilo = calculateDailyFiloFromPunches(livePunches, policy, {
             dateStr: dayInfo.date,
             todayIst,
@@ -696,6 +730,7 @@ async function processShadowMode({ deviceSerial, biometricUserIds }) {
               elapsedMinutes: liveFilo.elapsedMinutes,
               durationLabel: liveFilo.durationLabel,
               classification: liveFilo.classification,
+              classificationLabel: liveFilo.classificationLabel,
               requiresHrReview: liveFilo.requiresHrReview,
               overnightException: liveFilo.overnightException,
               reviewReasons: liveFilo.reviewReasons,
@@ -704,7 +739,40 @@ async function processShadowMode({ deviceSerial, biometricUserIds }) {
             };
 
             let savedAtt;
-            if (existingAtt && existingAtt.source === 'biometric') {
+            if (isAutoAbsentSystem && existingAtt) {
+              const reconcEntry = {
+                editedAt: new Date().toISOString(),
+                editedBy: 'system',
+                editedByName: 'Biometric Reconciliation',
+                editedByRole: 'system',
+                reason: 'Reversed system auto-absent upon valid biometric punch sync',
+                previousStatus: existingAtt.status || 'absent',
+                newStatus: liveFilo.derivedStatus,
+                previousCheckInAt: existingAtt.checkInAt || '',
+                newCheckInAt: liveFilo.firstPunchIst,
+                previousCheckOutAt: existingAtt.checkOutAt || '',
+                newCheckOutAt: liveFilo.lastPunchIst || '',
+              };
+              savedAtt = await Att.findByIdAndUpdate(
+                existingAtt._id,
+                {
+                  $set: {
+                    ...attPayload,
+                    previousAutoAbsent: true,
+                    autoAbsentReversedAt: new Date(),
+                  },
+                  $push: { correctionHistory: reconcEntry },
+                },
+                { returnDocument: 'after' }
+              );
+              auditLog.write({
+                action: 'BIOMETRIC_AUTO_ABSENT_RECONCILED',
+                actor: 'biometric-processor',
+                details: `Reversed auto-absent for ${attPayload.employeeName} (${attPayload.employeeCode}) on ${attPayload.date} -> ${attPayload.status} (${attPayload.checkInAt}-${attPayload.checkOutAt || 'open'})`,
+                module: 'Biometric',
+                ip: 'system',
+              });
+            } else if (existingAtt && existingAtt.source === 'biometric') {
               savedAtt = await Att.findByIdAndUpdate(
                 existingAtt._id,
                 { $set: attPayload },
@@ -726,7 +794,9 @@ async function processShadowMode({ deviceSerial, biometricUserIds }) {
                     ownershipVerified: true,
                     quarantineReason: '',
                     processedAt: new Date(),
-                    processingNote: 'Applied to official attendance',
+                    processingNote: isAutoAbsentSystem
+                      ? 'Reconciled system auto-absent into official biometric attendance'
+                      : 'Applied to official attendance',
                   },
                 }
               );

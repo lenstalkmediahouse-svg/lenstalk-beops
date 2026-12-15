@@ -11,6 +11,11 @@ const {
   resolveAndValidateActiveEmployee,
   buildVerifiedPersonalFilter,
 } = require('../employees/employee.eligibility');
+const {
+  runAutoMarkAbsentsForDate,
+  getDailyAttendanceOverview,
+  getAttendanceReportData,
+} = require('./attendance.automation');
 
 const Att = () => getModel('attendance_records');
 
@@ -83,6 +88,42 @@ router.get('/', async (req, res) => {
     const records = await Model.find(filter).sort({ date: -1 });
     res.json(records);
   } catch (err) { res.status(500).json({ message: err.message }); }
+});
+
+/**
+ * GET /api/attendance/daily-overview?date=YYYY-MM-DD
+ * Returns daily records + virtual Not Marked/Leave/Holiday rows + agent sync warning for HR/Admin/Ops Head.
+ */
+router.get('/daily-overview', async (req, res) => {
+  try {
+    if (!ATTENDANCE_READ_ALL_ROLES.includes(req.user.primaryRole)) {
+      return res.status(403).json({ message: 'Forbidden: Attendance overview is restricted to HR/Admin/Operations Head.' });
+    }
+    const overview = await getDailyAttendanceOverview(req.query.date);
+    res.json(overview);
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
+});
+
+/**
+ * GET /api/attendance/report-data?from=YYYY-MM-DD&to=YYYY-MM-DD&employeeId=...
+ * Read-only attendance dataset for A4 PDF reports (respects ATTENDANCE_READ_ALL_ROLES).
+ */
+router.get('/report-data', async (req, res) => {
+  try {
+    if (!ATTENDANCE_READ_ALL_ROLES.includes(req.user.primaryRole)) {
+      return res.status(403).json({ message: 'Forbidden: Attendance reporting is restricted to HR/Admin/Operations Head.' });
+    }
+    const data = await getAttendanceReportData({
+      fromDate: req.query.from,
+      toDate: req.query.to,
+      employeeId: req.query.employeeId || 'all',
+    });
+    res.json(data);
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
 });
 
 router.post('/', authenticate, async (req, res) => {
@@ -434,44 +475,29 @@ router.patch('/:id', authenticate, async (req, res) => {
 
 router.post('/auto-mark-absents', authenticate, restrictTo(...ATTENDANCE_MANAGER_ROLES), async (req, res) => {
   try {
-    const Model = Att();
-    const { date, employees } = req.body;
-    if (!date || !Array.isArray(employees) || employees.length === 0) {
-      return res.status(400).json({ message: 'date and employees array required.' });
+    const { date, employees } = req.body || {};
+    if (!date || !/^\d{4}-\d{2}-\d{2}$/.test(String(date))) {
+      return res.status(400).json({ message: 'Valid date (YYYY-MM-DD) is required.' });
     }
-    const existing = await Model.find({ date: { $regex: `^${date}` }, isArchived: { $ne: true } });
-    const existingIds = new Set(existing.map(r => r.employeeId?.toString()));
+    const requestedIds = Array.isArray(employees) && employees.length > 0
+      ? employees.map((e) => e?._id).filter((id) => id && mongoose.isValidObjectId(id))
+      : null;
 
-    const requestedIds = employees.map((e) => e?._id).filter((id) => id && mongoose.isValidObjectId(id));
-    const empDocs = requestedIds.length > 0 ? await Employee.find({ _id: { $in: requestedIds } }).lean() : [];
-    const empById = new Map(empDocs.map((e) => [e._id.toString(), e]));
+    const result = await runAutoMarkAbsentsForDate(date, {
+      triggeredBy: req.user?.name || req.user?.loginId || 'HR',
+      actorUserId: req.user._id,
+      respectCutoffForToday: false,
+      eligibleEmployeeFilterIds: requestedIds,
+    });
 
-    const created = [];
-    for (const emp of employees) {
-      const empData = emp?._id ? empById.get(emp._id.toString()) : null;
-      if (!isCanonicalActiveEmployee(empData)) continue; // Never auto-mark inactive/terminated/archived/superseded staff absent
-      if (!existingIds.has(emp._id?.toString())) {
-        const targetUserId = empData.userId ? empData.userId.toString() : null;
-
-        const doc = new Model({
-          userId: targetUserId,
-          employeeId: empData._id,
-          employeeName: empData.fullName || emp.fullName || emp.name,
-          employeeCode: empData.employeeCode || emp.employeeCode || '',
-          date,
-          month: String(date).slice(0, 7),
-          status: 'absent',
-          source: 'auto_absent',
-          checkInAt: '',
-          checkOutAt: '',
-          remarks: 'Auto-marked absent — no attendance logged',
-          createdBy: req.user._id,
-        });
-        await doc.save();
-        created.push(doc);
-      }
+    if (result.skipped) {
+      return res.json({ message: `Skipped auto-marking for ${date}: ${result.reason}`, created: [], ...result });
     }
-    res.json({ message: `${created.length} absent record(s) created for ${date}.`, created });
+    res.json({
+      message: `${result.createdCount} absent record(s) created for ${date}.`,
+      created: result.created,
+      ...result,
+    });
   } catch (err) { res.status(500).json({ message: err.message }); }
 });
 
