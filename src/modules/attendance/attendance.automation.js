@@ -915,7 +915,11 @@ async function getBiometricAgentBannerStatus() {
     nowMs - new Date(primaryAgent.lastHeartbeatAt).getTime() <= AGENT_ONLINE_THRESHOLD_MS
   );
   const queueDepth = activeAgents.reduce((s, a) => s + (Number(a.lastQueueDepth) || 0), 0);
-  const deviceErr = String((primaryDevice && primaryDevice.deviceConnectionError) || (primaryAgent && primaryAgent.lastSyncError) || '');
+  const rawDeviceErr = String((primaryDevice && primaryDevice.deviceConnectionError) || (primaryAgent && primaryAgent.lastSyncError) || '');
+  const isVerificationOnlyMsg = /(Incomplete punch read|Count mismatch|Partial sync|sync verification pending)/i.test(rawDeviceErr);
+  const covToday = primaryDevice
+    ? await BiometricSyncCoverage.findOne({ deviceSerial: primaryDevice.deviceSerial, date: todayIst }).lean()
+    : null;
   const lastSyncAt = (primaryDevice && (primaryDevice.lastCompletePunchSyncAt || primaryDevice.lastSuccessfulSyncAt))
     || (primaryAgent && primaryAgent.lastSyncAt)
     || null;
@@ -926,15 +930,31 @@ async function getBiometricAgentBannerStatus() {
   const durationSinceLastSyncSec = lastSyncAt ? Math.max(0, Math.round((nowMs - new Date(lastSyncAt).getTime()) / 1000)) : null;
   const syncStale = !lastSyncAt || (nowMs - new Date(lastSyncAt).getTime()) > staleThresholdMs;
 
+  // Connectivity (TCP/SDK reachability) is strictly separated from completeness verification
   const machineReachable = primaryDevice
-    ? (primaryDevice.deviceReachable !== null && primaryDevice.deviceReachable !== undefined
-        ? Boolean(primaryDevice.deviceReachable && !deviceErr)
-        : !deviceErr && Boolean(lastSyncAt))
+    ? (primaryDevice.deviceReachable === true
+        ? true
+        : (primaryDevice.deviceReachable === false
+            ? (isVerificationOnlyMsg ? true : false)
+            : (!rawDeviceErr && Boolean(lastConnAt))))
     : false;
+  const deviceErr = machineReachable ? '' : rawDeviceErr;
+  const verificationMsg = String(
+    (primaryDevice && primaryDevice.syncVerificationMessage)
+    || (isVerificationOnlyMsg ? rawDeviceErr : '')
+    || (covToday && covToday.verifiedComplete === false && /incomplete|mismatch/i.test(covToday.incompleteReason || '') ? covToday.incompleteReason : '')
+  );
+  const verificationPending = Boolean(
+    online && machineReachable && (
+      (primaryDevice && primaryDevice.syncVerificationStatus === 'VERIFICATION_PENDING')
+      || isVerificationOnlyMsg
+      || (covToday && covToday.verifiedComplete === false && /incomplete|mismatch/i.test(covToday.incompleteReason || ''))
+    )
+  );
 
   const syncUnavailableToday = Boolean(
     cfg.biometricAttendanceEnabled &&
-    (!primaryAgent || !online || !machineReachable || syncStale || queueDepth > 0)
+    (!primaryAgent || !online || !machineReachable || verificationPending || syncStale || queueDepth > 0)
   );
 
   // Also check if stuck REQUESTED or SYNCING has timed out
@@ -950,9 +970,12 @@ async function getBiometricAgentBannerStatus() {
 
   let nextScheduledSyncAt = null;
   if (online && primaryDevice) {
-    if (deviceErr || !machineReachable) {
+    if (!machineReachable) {
       const retryBaseMs = lastAttemptAt ? new Date(lastAttemptAt).getTime() : nowMs;
-      nextScheduledSyncAt = new Date(retryBaseMs + Math.min(30, pollSec) * 1000).toISOString();
+      nextScheduledSyncAt = new Date(retryBaseMs + Math.min(120, pollSec) * 1000).toISOString();
+    } else if (verificationPending) {
+      const retryBaseMs = lastAttemptAt ? new Date(lastAttemptAt).getTime() : nowMs;
+      nextScheduledSyncAt = new Date(retryBaseMs + Math.min(120, pollSec) * 1000).toISOString();
     } else if (lastSyncAt) {
       nextScheduledSyncAt = new Date(new Date(lastSyncAt).getTime() + pollSec * 1000).toISOString();
     }
@@ -967,12 +990,15 @@ async function getBiometricAgentBannerStatus() {
     recommendedAction = 'Complete one-time agent pairing from Super Admin → Biometric Agents.';
   } else if (!online) {
     warningMessage = 'Office PC Offline — punches remain safe on the biometric machine and will sync automatically when the PC boots.';
-  } else if (deviceErr || !machineReachable) {
+  } else if (!machineReachable) {
     const isCommErr = /RUNERR_NO_OPEN_COMM|-2/.test(deviceErr);
     warningMessage = `Office PC Online, but Biometric Machine is Unreachable${deviceErr ? ` (${deviceErr})` : ''} — unresolved attendance is held as Pending Sync.`;
     if (isCommErr) {
       recommendedAction = `Verify scanner power/Wi-Fi on the office LAN, confirm device IP hasn't changed via DHCP (configure router DHCP reservation for ${primaryDevice?.deviceIp || '192.168.29.11'} on TCP ${primaryDevice?.devicePort || 5005}), or check for port contention.`;
     }
+  } else if (verificationPending) {
+    warningMessage = `Biometric Machine Connected — Sync Verification Pending${verificationMsg ? ` (${verificationMsg})` : ''}. Retrieved punches are saved safely; unpunched records remain Pending Sync until a verified complete read finishes.`;
+    recommendedAction = 'Check Sync History or upgrade Windows Sync Agent to v1.4.1-reliability (uses ALL_GLOGS count verification for ReadMark=0 polling).';
   } else if (queueDepth > 0) {
     warningMessage = `${queueDepth} punch(es) pending upload from Windows PC offline queue — synchronization in progress.`;
   } else if (syncStale) {
@@ -1001,9 +1027,28 @@ async function getBiometricAgentBannerStatus() {
     secondsSinceHeartbeat: (primaryAgent && primaryAgent.lastHeartbeatAt) ? Math.max(0, Math.round((nowMs - new Date(primaryAgent.lastHeartbeatAt).getTime()) / 1000)) : null,
     pendingUploadsCount: queueDepth,
   };
+  const machineState = !primaryDevice
+    ? 'NOT_REGISTERED'
+    : (!online
+        ? 'UNKNOWN_PC_OFFLINE'
+        : (!machineReachable
+            ? 'UNREACHABLE'
+            : (verificationPending
+                ? 'CONNECTED_VERIFICATION_PENDING'
+                : (syncStale ? 'SYNC_STALE' : 'CONNECTED'))));
+  const machineLabel = !primaryDevice
+    ? 'Not Registered'
+    : (!online
+        ? 'Unknown (PC Offline)'
+        : (!machineReachable
+            ? 'Unreachable'
+            : (verificationPending
+                ? 'Connected — Sync Verification Pending'
+                : (syncStale ? 'Connected — Sync Delayed' : 'Connected'))));
+
   const machineConnection = {
-    state: !primaryDevice ? 'NOT_REGISTERED' : (!online ? 'UNKNOWN_PC_OFFLINE' : ((machineReachable && !deviceErr) ? (syncStale ? 'SYNC_STALE' : 'CONNECTED') : 'UNREACHABLE')),
-    label: !primaryDevice ? 'Not Registered' : (!online ? 'Unknown (PC Offline)' : ((machineReachable && !deviceErr) ? (syncStale ? 'Sync Delayed' : 'Connected') : 'Unreachable')),
+    state: machineState,
+    label: machineLabel,
     deviceIp: primaryDevice ? primaryDevice.deviceIp : '',
     devicePort: primaryDevice ? primaryDevice.devicePort : 5005,
     lastAttemptedSyncAt: lastAttemptAt,
@@ -1013,7 +1058,9 @@ async function getBiometricAgentBannerStatus() {
     durationSinceLastSuccessfulSyncLabel: durationSinceLastSyncSec !== null ? formatDurationSeconds(durationSinceLastSyncSec) : 'Never',
     nextScheduledSyncAt,
     currentSyncOperation: (manualState === 'SYNCING' || manualState === 'REQUESTED') ? manualState : ((primaryDevice && primaryDevice.currentSyncOperation) || 'IDLE'),
-    lastSyncError: deviceErr,
+    lastSyncError: machineReachable ? '' : deviceErr,
+    syncVerificationStatus: verificationPending ? 'VERIFICATION_PENDING' : ((primaryDevice && primaryDevice.syncVerificationStatus) || (machineReachable && !syncStale ? 'VERIFIED_COMPLETE' : 'UNKNOWN')),
+    syncVerificationMessage: verificationPending ? verificationMsg : '',
     manualSyncState: manualState,
     manualSyncMessage: manualMsg,
   };
