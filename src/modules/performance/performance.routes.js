@@ -160,7 +160,11 @@ router.get('/compute/:employeeId/:month', async (req, res) => {
 
     const presentDays  = attRecords.filter(a => a.status === 'present').length;
     const halfDays     = attRecords.filter(a => a.status === 'half_day').length;
-    const workingDays  = attRecords.filter(a => a.status !== 'holiday' && a.status !== 'comp_off').length;
+    const pendingSyncDays = attRecords.filter(a => a.status === 'pending_sync' || a.source === 'pending_sync').length;
+    // Pending Sync, holiday, comp_off, weekly_off and approved leave never inflate workingDays denominator or penalize KPI
+    const workingDays  = attRecords.filter(
+      a => !['holiday', 'comp_off', 'weekly_off', 'leave', 'pending_sync'].includes(a.status) && a.source !== 'pending_sync'
+    ).length;
     const attendanceScore = workingDays > 0
       ? Math.min(100, Math.round(((presentDays + halfDays * 0.5) / workingDays) * 100))
       : 0;
@@ -235,8 +239,10 @@ router.get('/compute/:employeeId/:month', async (req, res) => {
       dprComplianceScore: Math.max(0, dprComplianceScore),
       productivityScore:  Math.max(0, productivityScore),
       deadlineScore:      Math.max(0, deadlineScore),
+      pendingSyncDays,
+      hasPendingSyncWarning: pendingSyncDays > 0,
       _debug: {
-        presentDays, halfDays, workingDays,
+        presentDays, halfDays, pendingSyncDays, workingDays,
         dprSubmitted, baseWorkingDays,
         totalTasks: assignedTasks.length, completedTasks,
         completedWithDeadline: completedWithDeadline.length, onTimeTasks, overdueActive,

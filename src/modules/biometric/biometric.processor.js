@@ -667,10 +667,17 @@ async function processShadowMode({ deviceSerial, biometricUserIds }) {
           existingAtt.isManualOverride !== true &&
           existingAtt.isFinalized !== true
         );
+        const isPendingSyncSystem = Boolean(
+          existingAtt &&
+          (existingAtt.source === 'pending_sync' || existingAtt.status === 'pending_sync') &&
+          existingAtt.isManualOverride !== true &&
+          existingAtt.isFinalized !== true
+        );
+        const isReconcilableSystem = isAutoAbsentSystem || isPendingSyncSystem;
         const isProtectedExisting = Boolean(
           finalizedSalarySlip ||
           (existingAtt &&
-            !isAutoAbsentSystem &&
+            !isReconcilableSystem &&
             (existingAtt.isManualOverride === true ||
               ['hr_correction', 'manual', 'self_checkin'].includes(existingAtt.source) ||
               existingAtt.isFinalized === true))
@@ -739,14 +746,16 @@ async function processShadowMode({ deviceSerial, biometricUserIds }) {
             };
 
             let savedAtt;
-            if (isAutoAbsentSystem && existingAtt) {
+            if (isReconcilableSystem && existingAtt) {
               const reconcEntry = {
                 editedAt: new Date().toISOString(),
                 editedBy: 'system',
                 editedByName: 'Biometric Reconciliation',
                 editedByRole: 'system',
-                reason: 'Reversed system auto-absent upon valid biometric punch sync',
-                previousStatus: existingAtt.status || 'absent',
+                reason: isAutoAbsentSystem
+                  ? 'Reversed system auto-absent upon valid biometric punch sync'
+                  : 'Resolved Pending Sync attendance upon delayed biometric punch sync',
+                previousStatus: existingAtt.status || (isAutoAbsentSystem ? 'absent' : 'pending_sync'),
                 newStatus: liveFilo.derivedStatus,
                 previousCheckInAt: existingAtt.checkInAt || '',
                 newCheckInAt: liveFilo.firstPunchIst,
@@ -758,17 +767,17 @@ async function processShadowMode({ deviceSerial, biometricUserIds }) {
                 {
                   $set: {
                     ...attPayload,
-                    previousAutoAbsent: true,
-                    autoAbsentReversedAt: new Date(),
+                    ...(isAutoAbsentSystem ? { previousAutoAbsent: true, autoAbsentReversedAt: new Date() } : {}),
+                    ...(isPendingSyncSystem ? { previousPendingSync: true, pendingSyncResolvedAt: new Date(), pendingSyncReason: '' } : {}),
                   },
                   $push: { correctionHistory: reconcEntry },
                 },
                 { returnDocument: 'after' }
               );
               auditLog.write({
-                action: 'BIOMETRIC_AUTO_ABSENT_RECONCILED',
+                action: isAutoAbsentSystem ? 'BIOMETRIC_AUTO_ABSENT_RECONCILED' : 'BIOMETRIC_PENDING_SYNC_RECONCILED',
                 actor: 'biometric-processor',
-                details: `Reversed auto-absent for ${attPayload.employeeName} (${attPayload.employeeCode}) on ${attPayload.date} -> ${attPayload.status} (${attPayload.checkInAt}-${attPayload.checkOutAt || 'open'})`,
+                details: `${isAutoAbsentSystem ? 'Reversed auto-absent' : 'Resolved Pending Sync'} for ${attPayload.employeeName} (${attPayload.employeeCode}) on ${attPayload.date} -> ${attPayload.status} (${attPayload.checkInAt}-${attPayload.checkOutAt || 'open'})`,
                 module: 'Biometric',
                 ip: 'system',
               });
@@ -796,7 +805,9 @@ async function processShadowMode({ deviceSerial, biometricUserIds }) {
                     processedAt: new Date(),
                     processingNote: isAutoAbsentSystem
                       ? 'Reconciled system auto-absent into official biometric attendance'
-                      : 'Applied to official attendance',
+                      : (isPendingSyncSystem
+                          ? 'Resolved Pending Sync attendance into official biometric attendance'
+                          : 'Applied to official attendance'),
                   },
                 }
               );

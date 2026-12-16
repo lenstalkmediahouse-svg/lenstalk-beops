@@ -42,6 +42,15 @@ const biometricDeviceSchema = new mongoose.Schema(
       updatedAt: { type: Date, default: null },
     },
     lastSuccessfulSyncAt: { type: Date, default: null },
+    lastAttemptedSyncAt: { type: Date, default: null },
+    lastSuccessfulConnectionAt: { type: Date, default: null },
+    lastCompletePunchSyncAt: { type: Date, default: null },
+    lastCompleteSyncCoverageFromIst: { type: String, default: '' },
+    lastCompleteSyncCoverageToIst: { type: String, default: '' },
+    deviceMemoryStartIst: { type: String, default: '' },
+    deviceReachable: { type: Boolean, default: null },
+    deviceConnectionError: { type: String, default: '' },
+    currentSyncOperation: { type: String, default: 'IDLE' },
     lastUserSyncAt: { type: Date, default: null },
     lastCompleteUserSyncAt: { type: Date, default: null },
     lastUserSyncStatus: {
@@ -334,6 +343,27 @@ const biometricConfigSettingsSchema = new mongoose.Schema(
   { timestamps: true }
 );
 
+const biometricSyncCoverageSchema = new mongoose.Schema(
+  {
+    deviceSerial: { type: String, required: true, trim: true },
+    date: { type: String, required: true, trim: true }, // YYYY-MM-DD (Asia/Kolkata)
+    verifiedComplete: { type: Boolean, default: false },
+    coveredAfterCutoff: { type: Boolean, default: false },
+    verifiedAt: { type: Date, default: null },
+    lastAttemptedAt: { type: Date, default: null },
+    earliestPunchIst: { type: String, default: '' },
+    latestPunchIst: { type: String, default: '' },
+    deviceClockIst: { type: String, default: '' },
+    punchesObservedCount: { type: Number, default: 0 },
+    incompleteReason: { type: String, default: '' },
+    requiresHrReview: { type: Boolean, default: false },
+    agentId: { type: String, default: '' },
+  },
+  { timestamps: true }
+);
+biometricSyncCoverageSchema.index({ deviceSerial: 1, date: 1 }, { unique: true });
+biometricSyncCoverageSchema.index({ date: -1, coveredAfterCutoff: 1 });
+
 const BiometricDevice = mongoose.models.BiometricDevice || mongoose.model('BiometricDevice', biometricDeviceSchema, 'biometric_devices');
 const BiometricAgent = mongoose.models.BiometricAgent || mongoose.model('BiometricAgent', biometricAgentSchema, 'biometric_agents');
 const BiometricProvisioningToken = mongoose.models.BiometricProvisioningToken || mongoose.model('BiometricProvisioningToken', biometricProvisioningTokenSchema, 'biometric_provisioning_tokens');
@@ -344,6 +374,7 @@ const RawBiometricPunch = mongoose.models.RawBiometricPunch || mongoose.model('R
 const BiometricShadowDaily = mongoose.models.BiometricShadowDaily || mongoose.model('BiometricShadowDaily', biometricShadowDailySchema, 'biometric_shadow_daily');
 const BiometricSyncRun = mongoose.models.BiometricSyncRun || mongoose.model('BiometricSyncRun', biometricSyncRunSchema, 'biometric_sync_runs');
 const BiometricConfigSettings = mongoose.models.BiometricConfigSettings || mongoose.model('BiometricConfigSettings', biometricConfigSettingsSchema, 'biometric_config_settings');
+const BiometricSyncCoverage = mongoose.models.BiometricSyncCoverage || mongoose.model('BiometricSyncCoverage', biometricSyncCoverageSchema, 'biometric_sync_coverage');
 
 async function ensureBiometricIndexes() {
   await Promise.all([
@@ -357,6 +388,7 @@ async function ensureBiometricIndexes() {
     BiometricShadowDaily.syncIndexes(),
     BiometricSyncRun.syncIndexes(),
     BiometricConfigSettings.syncIndexes(),
+    BiometricSyncCoverage.syncIndexes(),
   ]);
 }
 
@@ -371,5 +403,6 @@ module.exports = {
   BiometricShadowDaily,
   BiometricSyncRun,
   BiometricConfigSettings,
+  BiometricSyncCoverage,
   ensureBiometricIndexes,
 };

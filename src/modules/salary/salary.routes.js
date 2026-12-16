@@ -8,7 +8,9 @@ const Employee = require('../employees/employee.model');
 const {
   isEmployeeEligibleForPayrollMonth,
   buildVerifiedPersonalFilter,
+  parseMonthInputToYYYYMM,
 } = require('../employees/employee.eligibility');
+const { getIstParts, ensureAutoAbsentConfig } = require('../attendance/attendance.automation');
 
 const Salary = () => getModel('salary_slips');
 
@@ -37,6 +39,67 @@ function requireSalaryWrite(req, res, next) {
   }
   return next();
 }
+
+/**
+ * Checks whether any unresolved Pending Sync attendance exists for the target employee/month
+ * so salary finalization is flagged and blocked until sync completes or HR reviews it.
+ */
+async function checkPendingSyncForPayroll({ employeeId = '', userId = '', monthInput = '' } = {}) {
+  const ym = parseMonthInputToYYYYMM(monthInput) || getIstParts(new Date()).monthStr;
+  const Att = getModel('attendance_records');
+  const attQuery = {
+    $or: [{ status: 'pending_sync' }, { source: 'pending_sync' }],
+    date: { $regex: `^${ym}` },
+    isArchived: { $ne: true },
+    isManualOverride: { $ne: true },
+  };
+  if (employeeId || userId) {
+    const idOr = [];
+    if (employeeId) idOr.push({ employeeId: String(employeeId) });
+    if (userId) idOr.push({ userId: String(userId) });
+    attQuery.$and = [{ $or: idOr }];
+  }
+
+  const pendingRecs = await Att.find(attQuery)
+    .select('employeeId employeeName employeeCode date pendingSyncReason remarks')
+    .lean();
+
+  const dates = Array.from(new Set(pendingRecs.map((r) => String(r.date || '').slice(0, 10)).filter(Boolean))).sort();
+  const affectedEmployeesMap = new Map();
+  for (const r of pendingRecs) {
+    const k = String(r.employeeId || r.employeeName || '');
+    if (!k) continue;
+    if (!affectedEmployeesMap.has(k)) {
+      affectedEmployeesMap.set(k, {
+        employeeId: String(r.employeeId || ''),
+        employeeName: r.employeeName || '',
+        employeeCode: r.employeeCode || '',
+        dates: [],
+      });
+    }
+    affectedEmployeesMap.get(k).dates.push(String(r.date || '').slice(0, 10));
+  }
+
+  return {
+    month: ym,
+    unresolvedCount: pendingRecs.length,
+    unresolvedDates: dates,
+    affectedEmployees: Array.from(affectedEmployeesMap.values()),
+    blocked: pendingRecs.length > 0,
+  };
+}
+
+// GET /api/salary/sync-readiness
+router.get('/sync-readiness', requireSalaryWrite, async (req, res) => {
+  try {
+    const month = req.query.month || '';
+    const employeeId = req.query.employeeId || '';
+    const check = await checkPendingSyncForPayroll({ employeeId, monthInput: month });
+    res.json({ success: true, data: check });
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
+});
 
 // GET /api/salary
 router.get('/', async (req, res) => {
@@ -83,6 +146,17 @@ router.post('/', requireSalaryWrite, async (req, res) => {
       resolvedName = emp.fullName || resolvedName;
     }
 
+    if (req.body.status === 'paid' && employeeId) {
+      const syncCheck = await checkPendingSyncForPayroll({ employeeId: String(employeeId), userId: resolvedUserId, monthInput: month });
+      if (syncCheck.blocked) {
+        return res.status(400).json({
+          code: 'PENDING_SYNC_PAYROLL_BLOCKED',
+          message: `Cannot finalize/mark salary as paid for ${resolvedName || 'employee'} (${syncCheck.month}): ${syncCheck.unresolvedCount} Pending Sync attendance date(s) unresolved (${syncCheck.unresolvedDates.join(', ')}). Complete biometric sync or resolve via HR Attendance Review first.`,
+          ...syncCheck,
+        });
+      }
+    }
+
     const doc = new Model({
       ...req.body,
       employee: resolvedName,
@@ -99,6 +173,24 @@ router.post('/', requireSalaryWrite, async (req, res) => {
 router.patch('/:id', requireSalaryWrite, async (req, res) => {
   try {
     const Model = Salary();
+    const existing = await Model.findById(req.params.id).lean();
+    if (!existing) return res.status(404).json({ message: 'Salary slip not found.' });
+
+    if (req.body && req.body.status === 'paid' && existing.status !== 'paid') {
+      const syncCheck = await checkPendingSyncForPayroll({
+        employeeId: existing.employeeId ? String(existing.employeeId) : '',
+        userId: existing.userId ? String(existing.userId) : '',
+        monthInput: req.body.month || existing.month,
+      });
+      if (syncCheck.blocked) {
+        return res.status(400).json({
+          code: 'PENDING_SYNC_PAYROLL_BLOCKED',
+          message: `Cannot finalize payment for ${existing.employee || 'employee'} (${syncCheck.month}): unresolved Pending Sync attendance on ${syncCheck.unresolvedDates.join(', ')}.`,
+          ...syncCheck,
+        });
+      }
+    }
+
     const doc = await Model.findByIdAndUpdate(req.params.id, req.body, { new: true });
     if (!doc) return res.status(404).json({ message: 'Salary slip not found.' });
     res.json(doc);
@@ -109,6 +201,22 @@ router.patch('/:id', requireSalaryWrite, async (req, res) => {
 router.patch('/:id/mark-paid', requireSalaryWrite, async (req, res) => {
   try {
     const Model = Salary();
+    const existing = await Model.findById(req.params.id).lean();
+    if (!existing) return res.status(404).json({ message: 'Salary slip not found.' });
+    if (existing.status !== 'paid') {
+      const syncCheck = await checkPendingSyncForPayroll({
+        employeeId: existing.employeeId ? String(existing.employeeId) : '',
+        userId: existing.userId ? String(existing.userId) : '',
+        monthInput: existing.month,
+      });
+      if (syncCheck.blocked) {
+        return res.status(400).json({
+          code: 'PENDING_SYNC_PAYROLL_BLOCKED',
+          message: `Cannot mark salary slip as paid for ${existing.employee || 'employee'} (${syncCheck.month}): unresolved Pending Sync attendance on ${syncCheck.unresolvedDates.join(', ')}. Complete biometric sync or review via HR Attendance first.`,
+          ...syncCheck,
+        });
+      }
+    }
     const doc = await Model.findByIdAndUpdate(
       req.params.id,
       { status: 'paid', payDate: new Date().toISOString().split('T')[0] },
@@ -124,6 +232,21 @@ router.post('/mark-all-paid', requireSalaryWrite, async (req, res) => {
   try {
     const Model = Salary();
     const { month } = req.body;
+    const pendingToPay = await Model.find({ status: { $ne: 'paid' }, ...(month ? { month } : {}), isArchived: { $ne: true } }).lean();
+    const monthsToCheck = month
+      ? [month]
+      : Array.from(new Set(pendingToPay.map((s) => s.month).filter(Boolean)));
+    for (const m of monthsToCheck) {
+      const syncCheck = await checkPendingSyncForPayroll({ monthInput: m });
+      if (syncCheck.blocked) {
+        return res.status(400).json({
+          code: 'PENDING_SYNC_PAYROLL_BLOCKED',
+          message: `Cannot finalize payroll for ${m}: ${syncCheck.unresolvedCount} Pending Sync attendance record(s) across ${syncCheck.affectedEmployees.map((e) => e.employeeName).join(', ')} (${syncCheck.unresolvedDates.join(', ')}). Resolve synchronization first.`,
+          ...syncCheck,
+        });
+      }
+    }
+
     const filter = { status: { $ne: 'paid' } };
     if (month) filter.month = month;
     const payDate = new Date().toISOString().split('T')[0];

@@ -16,12 +16,18 @@ const {
   BiometricShadowDaily,
   BiometricSyncRun,
   BiometricConfigSettings,
+  BiometricSyncCoverage,
 } = require('./biometric.models');
 const {
   encryptSecret,
   hashToken,
   authenticateBiometricAgent,
 } = require('./biometric.crypto');
+const {
+  recordSyncCoverageFromAgent,
+  reconcilePendingSyncForCoveredDates,
+  getBiometricAgentBannerStatus,
+} = require('../attendance/attendance.automation');
 const {
   DEFAULT_ATTENDANCE_POLICY,
   normalizePolicy,
@@ -34,7 +40,9 @@ const {
 
 const router = express.Router();
 
-const AGENT_ONLINE_THRESHOLD_MS = 180 * 1000;
+const AGENT_ONLINE_THRESHOLD_MS = 90 * 1000;
+const MANUAL_REQUESTED_TIMEOUT_MS = 90 * 1000;
+const MANUAL_SYNCING_TIMEOUT_MS = 180 * 1000;
 
 async function getOrInitGlobalConfig() {
   let cfg = await BiometricConfigSettings.findOne({ key: 'global' });
@@ -354,30 +362,74 @@ router.post('/agents/activate', async (req, res) => {
 router.post('/agents/heartbeat', authenticateBiometricAgent, async (req, res) => {
   try {
     const agent = req.biometricAgent;
-    const { agentVersion, queueDepth, lastDeviceError, telemetry } = req.body || {};
+    const {
+      agentVersion,
+      queueDepth,
+      lastDeviceError,
+      deviceError,
+      deviceReachable,
+      currentOperation,
+      lastDeviceAttemptUtc,
+      lastDeviceConnectUtc,
+      lastCompletePunchSyncUtc,
+      telemetry,
+    } = req.body || {};
 
-    agent.lastHeartbeatAt = new Date();
+    const now = new Date();
+    const resolvedErr = String(deviceError !== undefined ? deviceError : (lastDeviceError || '')).slice(0, 500);
+    agent.lastHeartbeatAt = now;
     if (agentVersion) agent.agentVersion = String(agentVersion).slice(0, 50);
     if (Number.isFinite(Number(queueDepth))) agent.lastQueueDepth = Number(queueDepth);
-    agent.lastSyncError = String(lastDeviceError || '').slice(0, 500);
+    agent.lastSyncError = resolvedErr;
     agent.lastSeenIp = getClientIp(req);
     await agent.save();
 
     const device = await BiometricDevice.findOne({ deviceSerial: agent.deviceSerial, isArchived: false });
-    if (device && telemetry && typeof telemetry === 'object') {
-      device.lastTelemetry = {
-        reportedSerial: String(telemetry.reportedSerial || ''),
-        productName: String(telemetry.productName || ''),
-        productCode: String(telemetry.productCode || ''),
-        deviceClockLocal: String(telemetry.deviceClockLocal || ''),
-        enrolledUsersCount: Number(telemetry.enrolledUsersCount) || 0,
-        storedAttendanceLogs: Number(telemetry.storedAttendanceLogs) || 0,
-        capacityEstimate: Number(telemetry.capacityEstimate) || device.capacityEstimate,
-        capacityUsedPercent: Number(telemetry.capacityUsedPercent) || 0,
-        deviceWarningThreshold: Number(telemetry.deviceWarningThreshold) || 0,
-        capacityWarning: Boolean(telemetry.capacityWarning),
-        updatedAt: new Date(),
-      };
+    if (device) {
+      if (deviceReachable !== undefined) {
+        device.deviceReachable = Boolean(deviceReachable);
+      } else if (resolvedErr) {
+        device.deviceReachable = false;
+      }
+      device.deviceConnectionError = resolvedErr;
+      if (currentOperation) {
+        device.currentSyncOperation = String(currentOperation).slice(0, 50);
+      }
+      if (lastDeviceAttemptUtc) {
+        const dt = new Date(lastDeviceAttemptUtc);
+        if (!Number.isNaN(dt.getTime())) device.lastAttemptedSyncAt = dt;
+      }
+      if (lastDeviceConnectUtc) {
+        const dt = new Date(lastDeviceConnectUtc);
+        if (!Number.isNaN(dt.getTime())) device.lastSuccessfulConnectionAt = dt;
+      }
+      if (lastCompletePunchSyncUtc) {
+        const dt = new Date(lastCompletePunchSyncUtc);
+        if (!Number.isNaN(dt.getTime()) && (!device.lastCompletePunchSyncAt || dt > device.lastCompletePunchSyncAt)) {
+          device.lastCompletePunchSyncAt = dt;
+        }
+      }
+      if (telemetry && typeof telemetry === 'object') {
+        device.lastTelemetry = {
+          reportedSerial: String(telemetry.reportedSerial || ''),
+          productName: String(telemetry.productName || ''),
+          productCode: String(telemetry.productCode || ''),
+          deviceClockLocal: String(telemetry.deviceClockLocal || ''),
+          enrolledUsersCount: Number(telemetry.enrolledUsersCount) || 0,
+          storedAttendanceLogs: Number(telemetry.storedAttendanceLogs) || 0,
+          capacityEstimate: Number(telemetry.capacityEstimate) || device.capacityEstimate,
+          capacityUsedPercent: Number(telemetry.capacityUsedPercent) || 0,
+          deviceWarningThreshold: Number(telemetry.deviceWarningThreshold) || 0,
+          capacityWarning: Boolean(telemetry.capacityWarning),
+          updatedAt: now,
+        };
+      }
+      // Recover timed-out manual sync requests so UI never stays stuck on REQUESTED / SYNCING indefinitely
+      if (device.manualSyncState === 'REQUESTED' && device.manualSyncRequestedAt && (now.getTime() - new Date(device.manualSyncRequestedAt).getTime()) > 90 * 1000 && !device.manualSyncRequested) {
+        device.manualSyncState = 'FAILED';
+        device.manualSyncMessage = 'Manual sync timed out before completion.';
+        device.manualSyncCompletedAt = now;
+      }
       await device.save();
     }
 
@@ -409,7 +461,19 @@ router.post('/agents/ingest-punches', authenticateBiometricAgent, async (req, re
   const startedAt = new Date();
   const agent = req.biometricAgent;
   try {
-    const { isFullResync, telemetry, punches } = req.body || {};
+    const {
+      isFullResync,
+      telemetry,
+      punches,
+      isCompletePunchSync,
+      expectedLogsCount,
+      retrievedLogsCount,
+      punchReadEndCode,
+      deviceCoverageStartIst,
+      deviceCoverageEndIst,
+      deviceClockIst,
+      queueDepthAfter,
+    } = req.body || {};
     if (!Array.isArray(punches)) {
       return res.status(400).json({ success: false, message: 'punches must be an array.' });
     }
@@ -543,17 +607,35 @@ router.post('/agents/ingest-punches', authenticateBiometricAgent, async (req, re
 
       const completedAt = new Date();
       const durationMs = Math.max(0, completedAt.getTime() - startedAt.getTime());
+      const effectiveQueueAfter = queueDepthAfter !== undefined ? Math.max(0, Number(queueDepthAfter) || 0) : (Number(agent.lastQueueDepth) || 0);
+      const cleanCovStart = deviceCoverageStartIst ? String(deviceCoverageStartIst).slice(0, 10) : '';
+      const cleanCovEnd = deviceCoverageEndIst ? String(deviceCoverageEndIst).slice(0, 10) : '';
 
       // Update device & agent status safely after durable punch write
       const deviceUpdate = {
         lastSuccessfulSyncAt: completedAt,
+        lastAttemptedSyncAt: completedAt,
+        lastSuccessfulConnectionAt: completedAt,
+        deviceReachable: true,
+        deviceConnectionError: '',
+        currentSyncOperation: effectiveQueueAfter > 0 ? 'UPLOADING' : 'IDLE',
         manualSyncRequested: false,
         forceFullResyncRequested: false,
-        manualSyncState: 'COMPLETED',
-        manualSyncMessage: `Synced ${acceptedCount} new (${duplicateCount} duplicate skipped)`,
+        manualSyncState: isCompletePunchSync === false ? 'FAILED' : 'COMPLETED',
+        manualSyncMessage: isCompletePunchSync === false
+          ? `Incomplete device read — saved ${acceptedCount} punch(es), awaiting complete sync`
+          : `Synced ${acceptedCount} new (${duplicateCount} duplicate skipped)`,
         manualSyncCompletedAt: completedAt,
         lastSyncDurationMs: durationMs,
       };
+      if (isCompletePunchSync !== false && effectiveQueueAfter === 0) {
+        deviceUpdate.lastCompletePunchSyncAt = completedAt;
+        if (cleanCovStart) {
+          deviceUpdate.lastCompleteSyncCoverageFromIst = cleanCovStart;
+          deviceUpdate.deviceMemoryStartIst = cleanCovStart;
+        }
+        if (cleanCovEnd) deviceUpdate.lastCompleteSyncCoverageToIst = cleanCovEnd;
+      }
       if (telemetry && typeof telemetry === 'object') {
         deviceUpdate.lastTelemetry = {
           reportedSerial: String(telemetry.reportedSerial || ''),
@@ -574,12 +656,32 @@ router.post('/agents/ingest-punches', authenticateBiometricAgent, async (req, re
       agent.lastSyncAt = new Date();
       agent.lastHeartbeatAt = new Date();
       agent.lastSyncError = '';
+      if (queueDepthAfter !== undefined) agent.lastQueueDepth = effectiveQueueAfter;
       await agent.save();
 
       // Execute shadow/live FILO attendance synthesis & quarantine reconciliation
       const cfg = await getOrInitGlobalConfig();
       if ((cfg.shadowModeOnly || cfg.biometricAttendanceEnabled) && seenBioUserIds.size > 0) {
         await processShadowMode({ deviceSerial, biometricUserIds: Array.from(seenBioUserIds) });
+      }
+
+      if (effectiveQueueAfter === 0) {
+        await recordSyncCoverageFromAgent({
+          deviceSerial,
+          agentId: agent.agentId,
+          completedAt,
+          deviceCoverageStartIst: cleanCovStart,
+          deviceCoverageEndIst: cleanCovEnd,
+          deviceClockIst: deviceClockIst || (telemetry && telemetry.deviceClockLocal) || '',
+          isCompletePunchSync,
+          retrievedLogsCount: retrievedLogsCount !== undefined ? retrievedLogsCount : punches.length,
+          punchReadEndCode,
+          queueDepthAfter: effectiveQueueAfter,
+          capacityWarning: Boolean(telemetry && telemetry.capacityWarning),
+        });
+        if (isCompletePunchSync !== false) {
+          await reconcilePendingSyncForCoveredDates(deviceSerial, completedAt);
+        }
       }
 
       await BiometricSyncRun.create({
@@ -589,6 +691,7 @@ router.post('/agents/ingest-punches', authenticateBiometricAgent, async (req, re
         acceptedCount,
         duplicateCount,
         totalReceived: punches.length,
+        queueDepthAfter: effectiveQueueAfter,
         durationMs,
         status: 'SUCCESS',
         triggeredBy: agent.agentLabel || agent.agentId,
@@ -1023,6 +1126,14 @@ router.post('/agents/sync-status', authenticateBiometricAgent, async (req, res) 
       durationMs = 0,
       errorMessage = '',
       telemetry,
+      isCompletePunchSync,
+      punchReadEndCode,
+      deviceCoverageStartIst,
+      deviceCoverageEndIst,
+      deviceClockIst,
+      queueDepthAfter,
+      deviceReachable,
+      currentOperation,
     } = req.body || {};
 
     const cleanState = ['SYNCING', 'COMPLETED', 'FAILED'].includes(String(state).toUpperCase())
@@ -1033,6 +1144,9 @@ router.post('/agents/sync-status', authenticateBiometricAgent, async (req, res) 
 
     agent.lastHeartbeatAt = now;
     agent.lastSeenIp = getClientIp(req);
+    if (queueDepthAfter !== undefined && Number.isFinite(Number(queueDepthAfter))) {
+      agent.lastQueueDepth = Math.max(0, Number(queueDepthAfter));
+    }
 
     if (device && telemetry && typeof telemetry === 'object') {
       device.lastTelemetry = {
@@ -1050,25 +1164,66 @@ router.post('/agents/sync-status', authenticateBiometricAgent, async (req, res) 
       };
     }
 
+    const effectiveQueueDepth = queueDepthAfter !== undefined ? Math.max(0, Number(queueDepthAfter) || 0) : (Number(agent.lastQueueDepth) || 0);
+
     if (cleanState === 'SYNCING') {
       if (device) {
+        device.lastAttemptedSyncAt = now;
+        device.currentSyncOperation = String(currentOperation || runType || 'SYNCING').slice(0, 50);
         device.manualSyncState = 'SYNCING';
         device.manualSyncMessage = 'Reading punches from biometric machine...';
       }
     } else if (cleanState === 'COMPLETED') {
       agent.lastSyncAt = now;
       agent.lastSyncError = '';
+      const cleanCovStart = deviceCoverageStartIst ? String(deviceCoverageStartIst).slice(0, 10) : '';
+      const cleanCovEnd = deviceCoverageEndIst ? String(deviceCoverageEndIst).slice(0, 10) : '';
+      const verifiedRead = isCompletePunchSync !== false && effectiveQueueDepth === 0;
       if (device) {
+        device.lastAttemptedSyncAt = now;
+        device.lastSuccessfulConnectionAt = now;
         device.lastSuccessfulSyncAt = now;
+        device.deviceReachable = true;
+        device.deviceConnectionError = '';
+        device.currentSyncOperation = 'IDLE';
         device.manualSyncRequested = false;
         device.forceFullResyncRequested = false;
-        device.manualSyncState = 'COMPLETED';
+        device.manualSyncState = verifiedRead ? 'COMPLETED' : 'FAILED';
         device.manualSyncCompletedAt = now;
         device.lastSyncDurationMs = Math.max(0, Number(durationMs) || 0);
-        device.manualSyncMessage = Number(acceptedCount) > 0
-          ? `Completed: ${acceptedCount} new punches saved (${duplicateCount} duplicates skipped).`
-          : `Completed cleanly: 0 new punches (${totalRetrieved} checked on machine).`;
+        if (verifiedRead) {
+          device.lastCompletePunchSyncAt = now;
+          if (cleanCovStart) {
+            device.lastCompleteSyncCoverageFromIst = cleanCovStart;
+            device.deviceMemoryStartIst = cleanCovStart;
+          }
+          if (cleanCovEnd) device.lastCompleteSyncCoverageToIst = cleanCovEnd;
+        }
+        device.manualSyncMessage = verifiedRead
+          ? (Number(acceptedCount) > 0
+              ? `Completed: ${acceptedCount} new punches saved (${duplicateCount} duplicates skipped).`
+              : `Completed cleanly: 0 new punches (${totalRetrieved} checked on machine).`)
+          : `Partial sync: machine read stopped early or ${effectiveQueueDepth} punches still queued.`;
       }
+
+      await recordSyncCoverageFromAgent({
+        deviceSerial: agent.deviceSerial,
+        agentId: agent.agentId,
+        completedAt: now,
+        deviceCoverageStartIst: cleanCovStart,
+        deviceCoverageEndIst: cleanCovEnd,
+        deviceClockIst: deviceClockIst || (telemetry && telemetry.deviceClockLocal) || '',
+        isCompletePunchSync,
+        retrievedLogsCount: Number(totalRetrieved) || 0,
+        punchReadEndCode,
+        queueDepthAfter: effectiveQueueDepth,
+        capacityWarning: Boolean(telemetry && telemetry.capacityWarning),
+        failed: false,
+      });
+      if (verifiedRead) {
+        await reconcilePendingSyncForCoveredDates(agent.deviceSerial, now);
+      }
+
       if (Number(acceptedCount) === 0 && (runType === 'MANUAL_SYNC' || runType === 'STARTUP')) {
         await BiometricSyncRun.create({
           deviceSerial: agent.deviceSerial,
@@ -1077,9 +1232,12 @@ router.post('/agents/sync-status', authenticateBiometricAgent, async (req, res) 
           totalReceived: Number(totalRetrieved) || 0,
           acceptedCount: 0,
           duplicateCount: Number(duplicateCount) || 0,
+          queueDepthAfter: effectiveQueueDepth,
           durationMs: Math.max(0, Number(durationMs) || 0),
-          status: 'SUCCESS',
-          errorMessage: `Completed cleanly (0 new punches; ${Number(totalRetrieved) || 0} checked on device).`,
+          status: verifiedRead ? 'SUCCESS' : 'PARTIAL',
+          errorMessage: verifiedRead
+            ? `Completed cleanly (0 new punches; ${Number(totalRetrieved) || 0} checked on device).`
+            : `Incomplete device log read (code=${punchReadEndCode}, pendingQueue=${effectiveQueueDepth}).`,
           triggeredBy: agent.agentLabel || agent.agentId,
           startedAt: new Date(now.getTime() - (Number(durationMs) || 0)),
           completedAt: now,
@@ -1089,11 +1247,23 @@ router.post('/agents/sync-status', authenticateBiometricAgent, async (req, res) 
       const cleanErr = String(errorMessage || 'Device synchronization error').slice(0, 500);
       agent.lastSyncError = cleanErr;
       if (device) {
+        device.lastAttemptedSyncAt = now;
+        device.deviceReachable = deviceReachable !== undefined ? Boolean(deviceReachable) : false;
+        device.deviceConnectionError = cleanErr;
+        device.currentSyncOperation = 'IDLE';
         device.manualSyncRequested = false;
         device.manualSyncState = 'FAILED';
         device.manualSyncCompletedAt = now;
         device.manualSyncMessage = cleanErr;
       }
+      await recordSyncCoverageFromAgent({
+        deviceSerial: agent.deviceSerial,
+        agentId: agent.agentId,
+        completedAt: now,
+        queueDepthAfter: effectiveQueueDepth,
+        failed: true,
+        incompleteReason: cleanErr,
+      });
       await BiometricSyncRun.create({
         deviceSerial: agent.deviceSerial,
         agentId: agent.agentId,
@@ -1101,6 +1271,7 @@ router.post('/agents/sync-status', authenticateBiometricAgent, async (req, res) 
         totalReceived: Number(totalRetrieved) || 0,
         acceptedCount: Number(acceptedCount) || 0,
         duplicateCount: Number(duplicateCount) || 0,
+        queueDepthAfter: effectiveQueueDepth,
         durationMs: Math.max(0, Number(durationMs) || 0),
         status: 'FAILED',
         errorMessage: cleanErr,
@@ -1146,6 +1317,8 @@ router.get('/status', restrictTo('super_admin', 'admin', 'hr'), async (req, res)
       failedSyncCount,
       shadowDailyCount,
       hrReviewRequiredCount,
+      coverageRows,
+      bannerStatus,
     ] = await Promise.all([
       RawBiometricPunch.countDocuments({}),
       RawBiometricPunch.countDocuments({ processingStatus: 'UNMAPPED' }),
@@ -1158,6 +1331,8 @@ router.get('/status', restrictTo('super_admin', 'admin', 'hr'), async (req, res)
       BiometricSyncRun.countDocuments({ status: 'FAILED' }),
       BiometricShadowDaily.countDocuments({}),
       BiometricShadowDaily.countDocuments({ requiresHrReview: true }),
+      BiometricSyncCoverage.find({}).sort({ date: -1 }).limit(21).lean(),
+      getBiometricAgentBannerStatus(),
     ]);
 
     const now = Date.now();
@@ -1168,30 +1343,72 @@ router.get('/status', restrictTo('super_admin', 'admin', 'hr'), async (req, res)
     }
 
     const policy = normalizePolicy(cfg);
-    const deviceSummaries = devices.map((d) => {
+    const deviceSummaries = await Promise.all(devices.map(async (d) => {
       const a = agentBySerial.get(d.deviceSerial) || null;
       const agentOnline = !!(a && a.online);
-      const devErr = a ? String(a.lastSyncError || '') : '';
+      const devErr = String(d.deviceConnectionError || (a ? a.lastSyncError : '') || '');
+      const lastCompleteSync = d.lastCompletePunchSyncAt || d.lastSuccessfulSyncAt || null;
+      const lastConnAt = d.lastSuccessfulConnectionAt || lastCompleteSync || null;
+      const lastAttemptAt = d.lastAttemptedSyncAt || (a ? a.lastHeartbeatAt : null);
+      const pollSec = d.pollIntervalSeconds || policy.syncIntervalSeconds || 300;
+      const durationSinceSyncSec = lastCompleteSync ? Math.max(0, Math.round((now - new Date(lastCompleteSync).getTime()) / 1000)) : null;
+      const syncStale = !lastCompleteSync || (now - new Date(lastCompleteSync).getTime()) > ((pollSec * 2 + 120) * 1000);
+      const reachable = d.deviceReachable !== null && d.deviceReachable !== undefined
+        ? Boolean(d.deviceReachable && !devErr)
+        : Boolean(!devErr && lastCompleteSync);
+
       let connectivityState = 'NO_ACTIVE_AGENT';
       if (a && !agentOnline) connectivityState = 'WINDOWS_PC_OFFLINE';
-      else if (agentOnline && devErr) connectivityState = 'BIOMETRIC_DEVICE_UNREACHABLE';
-      else if (agentOnline && d.lastSuccessfulSyncAt) connectivityState = 'CONNECTED';
+      else if (agentOnline && (devErr || !reachable)) connectivityState = 'BIOMETRIC_DEVICE_UNREACHABLE';
+      else if (agentOnline && lastCompleteSync) connectivityState = 'CONNECTED';
       else if (agentOnline) connectivityState = 'AGENT_ONLINE_PENDING_FIRST_SYNC';
 
-      const pollSec = d.pollIntervalSeconds || policy.syncIntervalSeconds || 300;
-      const nextScheduledSyncAt = (agentOnline && d.lastSuccessfulSyncAt)
-        ? new Date(new Date(d.lastSuccessfulSyncAt).getTime() + pollSec * 1000).toISOString()
-        : null;
+      let manualSyncState = d.manualSyncState || (d.manualSyncRequested ? 'REQUESTED' : 'IDLE');
+      let manualSyncMessage = d.manualSyncMessage || '';
+      if (manualSyncState === 'REQUESTED' && d.manualSyncRequestedAt && (now - new Date(d.manualSyncRequestedAt).getTime()) > MANUAL_REQUESTED_TIMEOUT_MS) {
+        manualSyncState = 'FAILED';
+        manualSyncMessage = 'Manual sync timed out awaiting agent response (check PC or machine connection).';
+        await BiometricDevice.updateOne(
+          { _id: d._id },
+          { $set: { manualSyncState: 'FAILED', manualSyncRequested: false, manualSyncMessage, manualSyncCompletedAt: new Date(now) } }
+        );
+      } else if (manualSyncState === 'SYNCING' && d.manualSyncRequestedAt && (now - new Date(d.manualSyncRequestedAt).getTime()) > MANUAL_SYNCING_TIMEOUT_MS) {
+        manualSyncState = 'FAILED';
+        manualSyncMessage = 'Sync operation stalled past 180s — reset cleanly; agent will retry automatically.';
+        await BiometricDevice.updateOne(
+          { _id: d._id },
+          { $set: { manualSyncState: 'FAILED', manualSyncRequested: false, currentSyncOperation: 'IDLE', manualSyncMessage, manualSyncCompletedAt: new Date(now) } }
+        );
+      }
+
+      let nextScheduledSyncAt = null;
+      if (agentOnline) {
+        if (devErr || !reachable) {
+          const retryBase = lastAttemptAt ? new Date(lastAttemptAt).getTime() : now;
+          nextScheduledSyncAt = new Date(retryBase + Math.min(30, pollSec) * 1000).toISOString();
+        } else if (lastCompleteSync) {
+          nextScheduledSyncAt = new Date(new Date(lastCompleteSync).getTime() + pollSec * 1000).toISOString();
+        }
+      }
 
       return {
         ...d,
         activeAgent: a,
         agentOnline,
+        deviceReachable: reachable,
+        lastSyncError: devErr,
+        lastAttemptedSyncAt: lastAttemptAt,
+        lastSuccessfulConnectionAt: lastConnAt,
+        lastCompletePunchSyncAt: lastCompleteSync,
+        durationSinceLastSuccessfulSyncSeconds: durationSinceSyncSec,
+        syncStale,
+        currentSyncOperation: (manualSyncState === 'SYNCING' || manualSyncState === 'REQUESTED') ? manualSyncState : (d.currentSyncOperation || 'IDLE'),
         connectivityState,
         nextScheduledSyncAt,
-        manualSyncState: d.manualSyncState || (d.manualSyncRequested ? 'REQUESTED' : 'IDLE'),
+        manualSyncState,
+        manualSyncMessage,
       };
-    });
+    }));
 
     res.json({
       success: true,
@@ -1199,6 +1416,16 @@ router.get('/status', restrictTo('super_admin', 'admin', 'hr'), async (req, res)
         settings: cfg,
         policy,
         devices: deviceSummaries,
+        connectivity: {
+          vpsConnection: bannerStatus.vpsConnection,
+          agentConnection: bannerStatus.agentConnection,
+          machineConnection: bannerStatus.machineConnection,
+          warningMessage: bannerStatus.warningMessage,
+          recommendedAction: bannerStatus.recommendedAction,
+          pendingSyncEmployeesCount: bannerStatus.pendingSyncEmployeesCount,
+          pendingSyncDates: bannerStatus.pendingSyncDates,
+        },
+        coverageHistory: coverageRows,
         stats: {
           totalRawPunches,
           unmappedPunchesCount,
@@ -1213,6 +1440,8 @@ router.get('/status', restrictTo('super_admin', 'admin', 'hr'), async (req, res)
           shadowDailyCount,
           hrReviewRequiredCount,
           pendingQueueDepth: activeAgents.reduce((s, a) => s + (a.lastQueueDepth || 0), 0),
+          pendingSyncEmployeesCount: bannerStatus.pendingSyncEmployeesCount,
+          pendingSyncDatesCount: (bannerStatus.pendingSyncDates || []).length,
         },
         recentRuns: recentRuns.map((r) => ({ ...r, friendlyMessage: friendlySyncMessage(r) })),
       },

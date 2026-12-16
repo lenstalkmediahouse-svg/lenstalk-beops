@@ -24,7 +24,7 @@ const Att = () => getModel('attendance_records');
 // Admin & Super Admin remain included pending explicit confirmation in Phase 3C/3E.
 const ATTENDANCE_MANAGER_ROLES = ['super_admin', 'hr'];
 const ATTENDANCE_READ_ALL_ROLES = ['super_admin', 'admin', 'hr', 'operations_head'];
-const VALID_STATUSES = ['present', 'late', 'half_day', 'absent', 'weekly_off', 'leave'];
+const VALID_STATUSES = ['present', 'late', 'half_day', 'absent', 'pending_sync', 'weekly_off', 'leave'];
 
 async function isBiometricOnlyActive() {
   try {
