@@ -24,14 +24,43 @@ async function resolveClientScope(user) {
   return { ok: true, clientId: cDoc._id, exactRx, nameUnique: dupCount === 1 };
 }
 
-function sanitizeGenericDocForClient(col, doc) {
+const CONFIDENTIAL_AGENCY_FIELDS = [
+  'agencyFee',
+  'agencyCommission',
+  'clientBillingAmount',
+  'agencyMarkup',
+  'agencyMargin',
+  'agencyRevenue',
+  'agencyProfit',
+  'profitMargin',
+  'internalFinancialNotes',
+];
+
+const INFLUENCER_GENERIC_COLS = new Set([
+  'lenstalk_influencers_v1',
+  'lenstalk_influencer_manual_v1',
+  'lenstalk_influencer_edits_v1',
+  'influencers',
+  'shoot_campaigns',
+]);
+
+function stripConfidentialAgencyFields(col, doc) {
   const obj = doc && typeof doc.toObject === 'function' ? doc.toObject() : { ...(doc || {}) };
+  if (INFLUENCER_GENERIC_COLS.has(col)) {
+    for (const key of CONFIDENTIAL_AGENCY_FIELDS) {
+      delete obj[key];
+    }
+  }
+  return obj;
+}
+
+function sanitizeGenericDocForClient(col, doc) {
+  const obj = stripConfidentialAgencyFields(col, doc);
   if (col === 'lenstalk_ads_v1') {
     delete obj.actualSpend;
     delete obj.notes;
   }
   if (['lenstalk_influencer_manual_v1', 'lenstalk_influencer_edits_v1'].includes(col)) {
-    delete obj.agencyFee;
     delete obj.agreedPayment;
     delete obj.notes;
   }
@@ -98,6 +127,9 @@ exports.getAll = async (req, res) => {
     if (req.user?.primaryRole === 'client') {
       return res.status(200).json(data.map((d) => sanitizeGenericDocForClient(req.params.module, d)));
     }
+    if (INFLUENCER_GENERIC_COLS.has(req.params.module)) {
+      return res.status(200).json(data.map((d) => stripConfidentialAgencyFields(req.params.module, d)));
+    }
     res.status(200).json(data);
   } catch (error) {
     res.status(500).json({ message: error.message });
@@ -119,6 +151,9 @@ exports.getById = async (req, res) => {
       }
       return res.status(200).json(sanitizeGenericDocForClient(req.params.module, doc));
     }
+    if (INFLUENCER_GENERIC_COLS.has(req.params.module)) {
+      return res.status(200).json(stripConfidentialAgencyFields(req.params.module, doc));
+    }
     res.status(200).json(doc);
   } catch (error) {
     res.status(500).json({ message: error.message });
@@ -127,8 +162,12 @@ exports.getById = async (req, res) => {
 
 exports.create = async (req, res) => {
   try {
+    const body = { ...(req.body || {}) };
+    if (INFLUENCER_GENERIC_COLS.has(req.params.module) && CONFIDENTIAL_AGENCY_FIELDS.some((k) => body[k] !== undefined)) {
+      return res.status(403).json({ message: 'Confidential agency financial fields cannot be written via generic operational endpoints.' });
+    }
     const Model = getModel(req.params.module);
-    const doc = new Model(req.body);
+    const doc = new Model(body);
     await doc.save();
 
     // Audit log: creation
@@ -140,7 +179,7 @@ exports.create = async (req, res) => {
       ip: req.ip || '—',
     });
 
-    res.status(201).json(doc);
+    res.status(201).json(INFLUENCER_GENERIC_COLS.has(req.params.module) ? stripConfidentialAgencyFields(req.params.module, doc) : doc);
   } catch (error) {
     res.status(400).json({ message: error.message });
   }
@@ -148,8 +187,12 @@ exports.create = async (req, res) => {
 
 exports.update = async (req, res) => {
   try {
+    const body = { ...(req.body || {}) };
+    if (INFLUENCER_GENERIC_COLS.has(req.params.module) && CONFIDENTIAL_AGENCY_FIELDS.some((k) => body[k] !== undefined)) {
+      return res.status(403).json({ message: 'Confidential agency financial fields cannot be written via generic operational endpoints.' });
+    }
     const Model = getModel(req.params.module);
-    const doc = await Model.findByIdAndUpdate(req.params.id, req.body, { new: true });
+    const doc = await Model.findByIdAndUpdate(req.params.id, body, { new: true });
     if (!doc) return res.status(404).json({ message: 'Not found' });
 
     // Audit log: update
@@ -161,7 +204,7 @@ exports.update = async (req, res) => {
       ip: req.ip || '—',
     });
 
-    res.status(200).json(doc);
+    res.status(200).json(INFLUENCER_GENERIC_COLS.has(req.params.module) ? stripConfidentialAgencyFields(req.params.module, doc) : doc);
   } catch (error) {
     res.status(400).json({ message: error.message });
   }

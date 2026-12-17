@@ -17,12 +17,51 @@ function checkAccess(req, res) {
   const allowed =
     ALLOWED_ROLES.includes(role) ||
     accessRoles.includes('Sales') ||
+    accessRoles.includes('Sales Head') ||
     accessRoles.includes('sales');
   if (!allowed) {
     res.status(403).json({ message: 'Access denied.' });
     return false;
   }
   return true;
+}
+
+const SENTINEL_CATEGORY_VALUES = new Set(['__all__', 'all', 'uncategorized', 'none', 'null', 'undefined', '']);
+
+async function resolveValidCategoryId(rawCatId) {
+  if (rawCatId === undefined || rawCatId === null) {
+    return { ok: true, value: null };
+  }
+  const str = String(rawCatId).trim();
+  if (SENTINEL_CATEGORY_VALUES.has(str)) {
+    return { ok: true, value: null };
+  }
+  if (!mongoose.isValidObjectId(str)) {
+    return { ok: false, status: 400, message: 'Invalid lead category selected.' };
+  }
+  const cat = await LeadCategory.findOne({ _id: str, isArchived: { $ne: true } }).select('_id').lean();
+  if (!cat) {
+    return { ok: false, status: 400, message: 'Selected lead category does not exist or has been removed.' };
+  }
+  return { ok: true, value: cat._id };
+}
+
+function parseOptionalNumber(val, fieldLabel) {
+  if (val === undefined || val === null || val === '') return { ok: true, value: null };
+  const n = Number(val);
+  if (!Number.isFinite(n) || n < 0) {
+    return { ok: false, status: 400, message: `${fieldLabel} must be a valid non-negative number.` };
+  }
+  return { ok: true, value: n };
+}
+
+function parseOptionalDate(val, fieldLabel) {
+  if (val === undefined || val === null || val === '') return { ok: true, value: null };
+  const d = new Date(val);
+  if (Number.isNaN(d.getTime())) {
+    return { ok: false, status: 400, message: `${fieldLabel} must be a valid date.` };
+  }
+  return { ok: true, value: d };
 }
 
 /** Is this user an admin-level viewer (sees all leads, not just own)? */
@@ -229,15 +268,30 @@ exports.createLead = async (req, res) => {
     if (!companyName?.trim()) return res.status(400).json({ message: 'Company name is required.' });
     if (!phone?.trim())       return res.status(400).json({ message: 'Phone number is required.' });
 
+    const catCheck = await resolveValidCategoryId(categoryId);
+    if (!catCheck.ok) return res.status(catCheck.status).json({ message: catCheck.message });
+
+    const cleanAssigneeId = assignedToId && String(assignedToId).trim() ? String(assignedToId).trim() : null;
     const role = req.user?.primaryRole;
     const selfAssign = ['sales_executive', 'telecaller'].includes(role);
-    const resolvedAssignee = assignedToId || (selfAssign ? req.user._id : null);
-    if (assignedToId) {
-      const assignCheck = await assertEligibleSalesAssignee(assignedToId);
+    const resolvedAssignee = cleanAssigneeId || (selfAssign ? req.user._id : null);
+    if (cleanAssigneeId) {
+      const assignCheck = await assertEligibleSalesAssignee(cleanAssigneeId);
       if (!assignCheck.ok) {
         return res.status(assignCheck.status).json({ message: assignCheck.message });
       }
     }
+
+    const followUpCheck = parseOptionalDate(nextFollowUpDate, 'Next Follow-up Date');
+    if (!followUpCheck.ok) return res.status(followUpCheck.status).json({ message: followUpCheck.message });
+    const meetingDateCheck = parseOptionalDate(meetingDate, 'Meeting Date');
+    if (!meetingDateCheck.ok) return res.status(meetingDateCheck.status).json({ message: meetingDateCheck.message });
+    const proposalAmtCheck = parseOptionalNumber(proposalAmount, 'Proposal Amount');
+    if (!proposalAmtCheck.ok) return res.status(proposalAmtCheck.status).json({ message: proposalAmtCheck.message });
+    const expectedPriceCheck = parseOptionalNumber(expectedPrice, 'Expected Price');
+    if (!expectedPriceCheck.ok) return res.status(expectedPriceCheck.status).json({ message: expectedPriceCheck.message });
+    const finalPriceCheck = parseOptionalNumber(finalPrice, 'Final Price');
+    if (!finalPriceCheck.ok) return res.status(finalPriceCheck.status).json({ message: finalPriceCheck.message });
 
     const lead = await Lead.create({
       companyName: companyName.trim(),
@@ -245,18 +299,18 @@ exports.createLead = async (req, res) => {
       email: email?.trim() || null,
       phone: phone.trim(),
       source: source || 'Manual',
-      categoryId: categoryId || null,
+      categoryId: catCheck.value,
       assignedToId: resolvedAssignee,
-      nextFollowUpDate: nextFollowUpDate || null,
-      meetingDate: meetingDate || null,
+      nextFollowUpDate: followUpCheck.value,
+      meetingDate: meetingDateCheck.value,
       meetingStatus: meetingStatus || 'NOT_SCHEDULED',
       meetingNotes: meetingNotes?.trim() || '',
-      proposalAmount: proposalAmount || null,
+      proposalAmount: proposalAmtCheck.value,
       proposalFileUrl: proposalFileUrl?.trim() || '',
       proposalStatus: proposalStatus || 'NOT_SENT',
       notes: notes?.trim() || '',
-      expectedPrice: expectedPrice || null,
-      finalPrice: finalPrice || null,
+      expectedPrice: expectedPriceCheck.value,
+      finalPrice: finalPriceCheck.value,
       createdById: req.user._id,
       activityLog: [{
         stage: 'NEW_LEAD',
@@ -274,6 +328,9 @@ exports.createLead = async (req, res) => {
     res.status(201).json(lead);
   } catch (err) {
     console.error('[Sales] createLead error:', err);
+    if (err.name === 'ValidationError' || err.name === 'CastError') {
+      return res.status(400).json({ message: err.message || 'Invalid lead data.' });
+    }
     res.status(500).json({ message: 'Server error.' });
   }
 };
@@ -291,25 +348,44 @@ exports.updateLead = async (req, res) => {
       return res.status(403).json({ message: 'Access denied — not your lead.' });
     }
 
+    if (req.body.categoryId !== undefined) {
+      const catCheck = await resolveValidCategoryId(req.body.categoryId);
+      if (!catCheck.ok) return res.status(catCheck.status).json({ message: catCheck.message });
+      lead.categoryId = catCheck.value;
+    }
+
     // Only assigning roles can set assignedToId
     const EDITABLE = [
       'companyName', 'contactPerson', 'email', 'phone', 'source',
-      'categoryId',
       'nextFollowUpDate', 'meetingDate', 'meetingStatus', 'meetingNotes',
       'proposalAmount', 'proposalFileUrl', 'proposalStatus',
       'notes', 'expectedPrice', 'finalPrice',
     ];
     if (isAdminViewer(req)) EDITABLE.push('assignedToId');
 
-    if (
-      req.body.assignedToId !== undefined &&
-      isAdminViewer(req) &&
-      req.body.assignedToId &&
-      String(req.body.assignedToId) !== String(lead.assignedToId || '')
-    ) {
-      const assignCheck = await assertEligibleSalesAssignee(req.body.assignedToId);
-      if (!assignCheck.ok) {
-        return res.status(assignCheck.status).json({ message: assignCheck.message });
+    if (req.body.assignedToId !== undefined && isAdminViewer(req)) {
+      const cleanAss = req.body.assignedToId ? String(req.body.assignedToId).trim() : '';
+      if (cleanAss && cleanAss !== String(lead.assignedToId || '')) {
+        const assignCheck = await assertEligibleSalesAssignee(cleanAss);
+        if (!assignCheck.ok) {
+          return res.status(assignCheck.status).json({ message: assignCheck.message });
+        }
+      }
+      req.body.assignedToId = cleanAss || null;
+    }
+
+    for (const [f, label] of [['nextFollowUpDate', 'Next Follow-up Date'], ['meetingDate', 'Meeting Date']]) {
+      if (req.body[f] !== undefined) {
+        const chk = parseOptionalDate(req.body[f], label);
+        if (!chk.ok) return res.status(chk.status).json({ message: chk.message });
+        req.body[f] = chk.value;
+      }
+    }
+    for (const [f, label] of [['proposalAmount', 'Proposal Amount'], ['expectedPrice', 'Expected Price'], ['finalPrice', 'Final Price']]) {
+      if (req.body[f] !== undefined) {
+        const chk = parseOptionalNumber(req.body[f], label);
+        if (!chk.ok) return res.status(chk.status).json({ message: chk.message });
+        req.body[f] = chk.value;
       }
     }
 
@@ -321,6 +397,9 @@ exports.updateLead = async (req, res) => {
     res.json(lead);
   } catch (err) {
     console.error('[Sales] updateLead error:', err);
+    if (err.name === 'ValidationError' || err.name === 'CastError') {
+      return res.status(400).json({ message: err.message || 'Invalid lead update payload.' });
+    }
     res.status(500).json({ message: 'Server error.' });
   }
 };
@@ -894,7 +973,10 @@ exports.getSalesTeam = async (req, res) => {
     const Employee = require('../employees/employee.model');
     const { isCanonicalActiveEmployee } = require('../employees/employee.eligibility');
     const team = await User.find({
-      primaryRole: { $in: ['sales_executive', 'telecaller', 'sales_head'] },
+      $or: [
+        { primaryRole: { $in: ['sales_executive', 'telecaller', 'sales_head'] } },
+        { accessRoles: { $in: ['Sales', 'Sales Head'] } },
+      ],
       isActive: true,
       status: 'active',
       suspensionLock: { $ne: true },

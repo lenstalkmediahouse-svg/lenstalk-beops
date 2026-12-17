@@ -11,6 +11,7 @@ const mongoose = require('mongoose');
 const router = express.Router();
 const { authenticate } = require('../../middleware/auth');
 const getModel = require('../generic/generic.model');
+const InfluencerCampaign = require('../influencer-campaigns/influencerCampaign.model');
 const auditLog = require('../../middleware/auditLogger');
 const {
   round2,
@@ -620,6 +621,497 @@ router.get('/due-tracker', async (req, res) => {
     });
   } catch (err) {
     console.error('[Accounts] due-tracker error:', err);
+    res.status(500).json({ message: err.message });
+  }
+});
+
+// ── CREATOR PAYMENT REQUESTS COORDINATION (Zero Duplicate Ledger) ────────────
+// Accounts views pending/partial creator payment requests from Operations -> Influencer Campaigns
+// and records actual OUT payments into lenstalk_account_slips_v1, linking the verified slip ID back.
+router.get('/creator-payment-requests', async (req, res) => {
+  try {
+    const includePaid = req.query.includePaid === 'true';
+    const statuses = includePaid ? ['requested', 'partially_paid', 'paid'] : ['requested', 'partially_paid'];
+    const campaigns = await InfluencerCampaign.find({
+      isArchived: { $ne: true },
+      'influencers.paymentRequestStatus': { $in: statuses },
+    })
+      .select('campaignName client clientId projectRef status influencers')
+      .lean();
+
+    const slipIds = [];
+    for (const c of campaigns) {
+      for (const inf of (c.influencers || [])) {
+        if (statuses.includes(inf.paymentRequestStatus)) {
+          (inf.linkedAccountSlipIds || []).forEach((sid) => slipIds.push(sid));
+        }
+      }
+    }
+    const activeSlips = slipIds.length > 0
+      ? await AccountSlip().find({ _id: { $in: slipIds }, isArchived: { $ne: true } }).select('_id refNumber grandTotal date').lean()
+      : [];
+    const activeSlipMap = new Map(activeSlips.map((s) => [String(s._id), s]));
+
+    const items = [];
+    for (const c of campaigns) {
+      for (const inf of (c.influencers || [])) {
+        if (!statuses.includes(inf.paymentRequestStatus)) continue;
+        const verifiedSlips = (inf.linkedAccountSlipIds || [])
+          .map((sid) => activeSlipMap.get(String(sid)))
+          .filter(Boolean);
+        const verifiedPaid = round2(verifiedSlips.reduce((s, sl) => s + (parseFloat(sl.grandTotal) || 0), 0));
+        const agreed = round2(parseFloat(inf.agreedPayment) || 0);
+        const remaining = Math.max(0, round2(agreed - verifiedPaid));
+        items.push({
+          campaignId: c._id,
+          campaignName: c.campaignName,
+          client: c.client || '',
+          projectRef: c.projectRef || '',
+          entryId: inf._id,
+          creatorName: inf.name,
+          platform: inf.platform || '',
+          handle: inf.handle || '',
+          phone: inf.phone || '',
+          agreedPayment: agreed,
+          paymentRequestedAmount: round2(parseFloat(inf.paymentRequestedAmount) || remaining),
+          paidAmountTotal: verifiedPaid,
+          remainingAmount: remaining,
+          paymentRequestStatus: verifiedPaid >= agreed && agreed > 0 ? 'paid' : (verifiedPaid > 0 ? 'partially_paid' : inf.paymentRequestStatus),
+          paymentRequestedAt: inf.paymentRequestedAt || null,
+          paymentRequestedBy: inf.paymentRequestedBy || '',
+          paymentRequestNote: inf.paymentRequestNote || '',
+          linkedSlips: verifiedSlips.map((s) => ({ _id: s._id, refNumber: s.refNumber, amount: s.grandTotal, date: s.date })),
+        });
+      }
+    }
+    items.sort((a, b) => new Date(b.paymentRequestedAt || 0) - new Date(a.paymentRequestedAt || 0));
+    res.json(items);
+  } catch (err) {
+    console.error('[Accounts] creator-payment-requests error:', err);
+    res.status(500).json({ message: err.message });
+  }
+});
+
+router.post('/creator-payment-requests/record-slip', async (req, res) => {
+  try {
+    const {
+      campaignId, entryId, accountClientId, linkedLogId,
+      paymentAmount, date, mode, remarks, idempotencyKey,
+    } = req.body;
+
+    if (!mongoose.isValidObjectId(campaignId) || !mongoose.isValidObjectId(entryId)) {
+      return res.status(400).json({ message: 'Valid campaignId and entryId are required.' });
+    }
+    const amt = round2(parseFloat(paymentAmount));
+    if (!Number.isFinite(amt) || amt <= 0) {
+      return res.status(400).json({ message: 'Valid positive payment amount is required.' });
+    }
+    if (!accountClientId || !mongoose.isValidObjectId(accountClientId)) {
+      return res.status(400).json({ message: 'Valid Accounts Client selection is required.' });
+    }
+
+    const clientDoc = await AccountClient().findOne({ _id: accountClientId, isArchived: { $ne: true } }).lean();
+    if (!clientDoc) {
+      return res.status(404).json({ message: 'Accounts client not found.' });
+    }
+
+    let logDoc = null;
+    if (linkedLogId) {
+      if (!mongoose.isValidObjectId(linkedLogId)) {
+        return res.status(400).json({ message: 'Invalid linked Project ID.' });
+      }
+      logDoc = await AccountLog().findOne({ _id: linkedLogId, isArchived: { $ne: true } }).lean();
+      if (!logDoc) {
+        return res.status(404).json({ message: 'Selected Accounts Project not found.' });
+      }
+      const logClientId = logDoc.accountClientId ? String(logDoc.accountClientId) : null;
+      const logClientKey = resolveDocClientKey(logDoc);
+      if ((logClientId && logClientId !== String(clientDoc._id)) || (!logClientId && logClientKey !== (clientDoc.normalizedKey || normalizeKey(clientDoc.clientName)))) {
+        return res.status(403).json({ message: 'Forbidden: Selected project does not belong to the chosen Accounts client.' });
+      }
+    }
+
+    const campaign = await InfluencerCampaign.findOne({ _id: campaignId, isArchived: { $ne: true } });
+    if (!campaign) return res.status(404).json({ message: 'Influencer campaign not found.' });
+    const entry = campaign.influencers.id(entryId);
+    if (!entry) return res.status(404).json({ message: 'Creator entry not found in campaign.' });
+
+    // Idempotency check prevents duplicate AccountSlip creation on retries / double-clicks
+    const cleanIdem = idempotencyKey ? String(idempotencyKey).trim() : '';
+    if (cleanIdem) {
+      const existingSlip = await AccountSlip().findOne({ idempotencyKey: cleanIdem, isArchived: { $ne: true } }).lean();
+      if (existingSlip) {
+        return res.status(200).json({
+          duplicatePrevented: true,
+          slip: existingSlip,
+          message: `Existing OUT slip ${existingSlip.refNumber} returned (idempotent).`,
+        });
+      }
+    }
+
+    const existingSlipIds = Array.isArray(entry.linkedAccountSlipIds) ? entry.linkedAccountSlipIds : [];
+    const existingActiveSlips = existingSlipIds.length > 0
+      ? await AccountSlip().find({ _id: { $in: existingSlipIds }, isArchived: { $ne: true } }).select('grandTotal').lean()
+      : [];
+    const alreadyPaid = round2(existingActiveSlips.reduce((s, sl) => s + (parseFloat(sl.grandTotal) || 0), 0));
+    const agreed = round2(parseFloat(entry.agreedPayment) || 0);
+    const remaining = Math.max(0, round2(agreed - alreadyPaid));
+    if (agreed > 0 && amt > remaining + 0.01) {
+      return res.status(400).json({
+        message: `Payment amount (₹${amt}) exceeds remaining creator balance (₹${remaining}). Already paid: ₹${alreadyPaid}.`,
+      });
+    }
+
+    const payDate = date && /^\d{4}-\d{2}-\d{2}/.test(String(date)) ? String(date).slice(0, 10) : new Date().toISOString().slice(0, 10);
+    const txTime = `${payDate}T12:00`;
+    const newSlip = await AccountSlip().create({
+      refNumber: generateAccountRef('AS'),
+      date: payDate,
+      accountClientId: clientDoc._id,
+      clientName: clientDoc.clientName,
+      companyName: clientDoc.companyName || clientDoc.clientName,
+      linkedLogId: logDoc ? logDoc._id : '',
+      linkedLogRef: logDoc ? (logDoc.refNumber || '') : '',
+      serviceDetails: `${campaign.campaignName} — Creator Payout (${entry.name})`,
+      remarks: String(remarks || entry.paymentRequestNote || '').trim(),
+      paymentMode: String(mode || '').trim(),
+      categories: [
+        {
+          id: uid(),
+          name: 'Influencer Expense',
+          items: [
+            {
+              id: uid(),
+              name: `${entry.name}${entry.handle ? ` (${entry.handle})` : ''} — ${campaign.campaignName}`,
+              amount: String(amt),
+              timestamp: txTime,
+            },
+          ],
+        },
+      ],
+      grandTotal: amt,
+      creatorCampaignRef: { campaignId: String(campaign._id), entryId: String(entry._id) },
+      ...(cleanIdem ? { idempotencyKey: cleanIdem } : {}),
+      isArchived: false,
+      archivedAt: null,
+    });
+
+    const newPaidTotal = round2(alreadyPaid + amt);
+    const nextStatus = agreed > 0 && newPaidTotal >= agreed ? 'paid' : 'partially_paid';
+
+    await InfluencerCampaign.updateOne(
+      { _id: campaign._id, 'influencers._id': entry._id },
+      {
+        $addToSet: { 'influencers.$.linkedAccountSlipIds': newSlip._id },
+        $set: {
+          'influencers.$.paidAmountTotal': newPaidTotal,
+          'influencers.$.paymentRequestStatus': nextStatus,
+          'influencers.$.lastPaymentAt': new Date(),
+        },
+      }
+    );
+
+    auditLog.write({
+      action: 'CREATOR_PAYMENT_SLIP_RECORDED',
+      actor: req.user?.name || req.user?.loginId || 'Accountant',
+      details: `Recorded OUT slip ${newSlip.refNumber} (₹${amt}) for creator ${entry.name} (${campaign.campaignName}) under client ${clientDoc.clientName}`,
+      module: 'Accounts',
+      ip: req.ip || '—',
+    });
+
+    res.status(201).json({
+      slip: newSlip,
+      paidAmountTotal: newPaidTotal,
+      paymentRequestStatus: nextStatus,
+      remainingAmount: Math.max(0, round2(agreed - newPaidTotal)),
+    });
+  } catch (err) {
+    console.error('[Accounts] record-slip error:', err);
+    res.status(500).json({ message: err.message });
+  }
+});
+
+// ── ACCOUNTS CLIENTS: READ-ONLY MULTI-PROJECT FINANCIAL STATEMENT API ────────
+// Single authoritative source for Print IN Receipt, Print OUT Receipt, Print IN & OUT Summary.
+function extractIstDateOnly(raw) {
+  if (!raw) return '';
+  const s = String(raw).trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
+  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(s) && !s.endsWith('Z') && !/[+-]\d{2}:\d{2}$/.test(s)) {
+    return s.slice(0, 10);
+  }
+  const d = new Date(s);
+  if (Number.isNaN(d.getTime())) return s.slice(0, 10);
+  return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(d);
+}
+
+router.get('/clients/:id/statement', async (req, res) => {
+  try {
+    const clientId = req.params.id;
+    if (!mongoose.isValidObjectId(clientId)) {
+      return res.status(400).json({ message: 'Invalid Accounts Client ID.' });
+    }
+    const clientDoc = await AccountClient().findOne({ _id: clientId, isArchived: { $ne: true } }).lean();
+    if (!clientDoc) {
+      return res.status(404).json({ message: 'Accounts client not found.' });
+    }
+
+    const projectScopeRaw = String(req.query.projectScope || 'all').toLowerCase();
+    const projectScope = ['all', 'single', 'multi'].includes(projectScopeRaw) ? projectScopeRaw : 'all';
+    const requestedProjectIds = String(req.query.projectIds || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    const periodModeRaw = String(req.query.periodMode || 'all').toLowerCase();
+    const periodMode = ['all', 'month', 'range'].includes(periodModeRaw) ? periodModeRaw : 'all';
+    const monthParam = /^\d{4}-\d{2}$/.test(String(req.query.month || '')) ? String(req.query.month) : '';
+    const fromParam = /^\d{4}-\d{2}-\d{2}$/.test(String(req.query.from || '')) ? String(req.query.from) : '';
+    const toParam = /^\d{4}-\d{2}-\d{2}$/.test(String(req.query.to || '')) ? String(req.query.to) : '';
+
+    const inPeriod = (dateVal) => {
+      if (periodMode === 'all') return true;
+      const dStr = extractIstDateOnly(dateVal);
+      if (!dStr) return false;
+      if (periodMode === 'month') return monthParam ? dStr.startsWith(monthParam) : true;
+      if (fromParam && dStr < fromParam) return false;
+      if (toParam && dStr > toParam) return false;
+      return true;
+    };
+
+    const clientKey = clientDoc.normalizedKey || normalizeKey(clientDoc.clientName || clientDoc.companyName);
+    const [allActiveClients, allActiveLogs, allActiveSlips] = await Promise.all([
+      AccountClient().find({ isArchived: { $ne: true } }).select('_id normalizedKey clientName companyName').lean(),
+      AccountLog().find({ isArchived: { $ne: true } }).sort({ date: 1, createdAt: 1 }).lean(),
+      AccountSlip().find({ isArchived: { $ne: true } }).sort({ date: 1, createdAt: 1 }).lean(),
+    ]);
+
+    const duplicateKeyCount = allActiveClients.filter(
+      (c) => (c.normalizedKey || normalizeKey(c.clientName || c.companyName)) === clientKey
+    ).length;
+    const isClientKeyUnique = Boolean(clientKey) && duplicateKeyCount === 1;
+
+    const clientProjects = allActiveLogs
+      .map(enrichProject)
+      .filter((p) => {
+        if (p.accountClientId) return String(p.accountClientId) === String(clientDoc._id);
+        return isClientKeyUnique && resolveDocClientKey(p) === clientKey;
+      });
+
+    const ownedProjectById = new Map(clientProjects.map((p) => [String(p._id), p]));
+
+    let selectedProjects = clientProjects;
+    if (projectScope === 'single' || projectScope === 'multi') {
+      if (requestedProjectIds.length === 0) {
+        return res.status(400).json({ message: 'Select at least one project for this report scope.' });
+      }
+      for (const pid of requestedProjectIds) {
+        if (!ownedProjectById.has(pid)) {
+          return res.status(403).json({
+            message: 'Forbidden: Selected project does not belong to the chosen client.',
+          });
+        }
+      }
+      const uniqueSelectedIds = Array.from(new Set(requestedProjectIds));
+      selectedProjects = uniqueSelectedIds.map((pid) => ownedProjectById.get(pid));
+    }
+
+    const selectedProjectIdSet = new Set(selectedProjects.map((p) => String(p._id)));
+
+    // Build IN Transactions cleanly (strictly paymentEntries[] = cash actually received)
+    const inTransactions = [];
+    const projectInTotals = new Map();
+    for (const p of selectedProjects) {
+      let projPeriodIn = 0;
+      const entries = Array.isArray(p.paymentEntries) ? [...p.paymentEntries] : [];
+      entries.sort((a, b) => new Date(a?.date || 0) - new Date(b?.date || 0));
+      entries.forEach((ev, idx) => {
+        const amt = round2(parseFloat(ev?.amount));
+        if (!Number.isFinite(amt) || amt <= 0) return;
+        const rawDate = ev?.date || p.date || p.createdAt;
+        if (!inPeriod(rawDate)) return;
+        projPeriodIn = round2(projPeriodIn + amt);
+        inTransactions.push({
+          projectId: String(p._id),
+          projectName: p.projectName || '—',
+          projectRef: p.refNumber || '—',
+          txnRef: ev?.id || `TXN-${idx + 1}`,
+          date: rawDate,
+          dateIst: extractIstDateOnly(rawDate),
+          mode: ev?.mode || '—',
+          description: ev?.remarks || p.serviceDetails || p.projectName || 'Incoming payment',
+          amount: amt,
+        });
+      });
+      projectInTotals.set(String(p._id), projPeriodIn);
+    }
+
+    // Deduplicate OUT Slips by _id across linked project slips + unlinked client slips
+    const seenSlipIds = new Set();
+    const projectOutTransactions = new Map(); // projectId -> []
+    const projectOutTotals = new Map(); // projectId -> number
+    const unlinkedOutTransactions = [];
+    let unlinkedOutTotal = 0;
+
+    const pushValidSlipItems = (slip, targetList, targetProjectId = null, targetProjectName = 'Unlinked Client Expense', targetProjectRef = '—') => {
+      let slipInPeriodSum = 0;
+      const cats = Array.isArray(slip.categories) ? slip.categories : [];
+      cats.forEach((cat) => {
+        const catName = String(cat?.name || 'General Expense').trim();
+        (cat?.items || []).forEach((it) => {
+          const itemAmt = round2(parseFloat(it?.amount));
+          const itemName = String(it?.name || '').trim();
+          // Exclude empty placeholder rows cleanly (observed in live production slips)
+          if ((!itemName && !(itemAmt > 0)) || itemAmt <= 0) return;
+          const txDate = it?.timestamp || slip.date || slip.createdAt;
+          if (!inPeriod(txDate)) return;
+          slipInPeriodSum = round2(slipInPeriodSum + itemAmt);
+          targetList.push({
+            slipId: String(slip._id),
+            slipRef: slip.refNumber || '—',
+            projectId: targetProjectId,
+            projectName: targetProjectName,
+            projectRef: targetProjectRef,
+            date: txDate,
+            dateIst: extractIstDateOnly(txDate),
+            payee: itemName || catName,
+            category: catName,
+            description: slip.remarks || slip.serviceDetails || itemName || '—',
+            mode: String(slip.paymentMode || '').trim() || '—',
+            amount: itemAmt,
+          });
+        });
+      });
+      return slipInPeriodSum;
+    };
+
+    for (const s of allActiveSlips) {
+      const sid = String(s._id);
+      if (seenSlipIds.has(sid)) continue;
+      if (s.linkedLogId && ownedProjectById.has(String(s.linkedLogId))) {
+        const pid = String(s.linkedLogId);
+        if (!selectedProjectIdSet.has(pid)) continue;
+        seenSlipIds.add(sid);
+        const proj = ownedProjectById.get(pid);
+        if (!projectOutTransactions.has(pid)) projectOutTransactions.set(pid, []);
+        const added = pushValidSlipItems(s, projectOutTransactions.get(pid), pid, proj.projectName, proj.refNumber);
+        projectOutTotals.set(pid, round2((projectOutTotals.get(pid) || 0) + added));
+      }
+    }
+
+    if (projectScope === 'all' && req.query.includeUnlinked !== 'false') {
+      for (const s of allActiveSlips) {
+        const sid = String(s._id);
+        if (seenSlipIds.has(sid)) continue;
+        if (s.linkedLogId) continue;
+        const belongsById = s.accountClientId && String(s.accountClientId) === String(clientDoc._id);
+        const belongsByName = !s.accountClientId && isClientKeyUnique && resolveDocClientKey(s) === clientKey;
+        if (!belongsById && !belongsByName) continue;
+        seenSlipIds.add(sid);
+        const added = pushValidSlipItems(s, unlinkedOutTransactions, null, 'Unlinked Client Expenses', '—');
+        unlinkedOutTotal = round2(unlinkedOutTotal + added);
+      }
+    }
+
+    const totalInReceived = round2(inTransactions.reduce((sum, t) => sum + t.amount, 0));
+    const totalLinkedOutPaid = round2(Array.from(projectOutTotals.values()).reduce((sum, v) => sum + v, 0));
+    const totalOutPaid = round2(totalLinkedOutPaid + unlinkedOutTotal);
+    const netCashBalance = round2(totalInReceived - totalOutPaid);
+
+    const projectBreakdowns = selectedProjects.map((p) => {
+      const pid = String(p._id);
+      const inAmt = projectInTotals.get(pid) || 0;
+      const outAmt = projectOutTotals.get(pid) || 0;
+      const outList = projectOutTransactions.get(pid) || [];
+      const inList = inTransactions.filter((t) => t.projectId === pid);
+      const baseExGst = round2(parseFloat(p.totalAmount) || 0);
+      const estimatedMargin = periodMode === 'all' ? round2(baseExGst - outAmt) : null;
+      return {
+        projectId: pid,
+        refNumber: p.refNumber || '—',
+        projectName: p.projectName || '—',
+        serviceDetails: p.serviceDetails || '',
+        date: p.date || p.createdAt || null,
+        dueDate: p.dueDate || null,
+        accountClearance: p.accountClearance,
+        paymentStatus: p.paymentStatus,
+        contractValueExGst: baseExGst,
+        gstEnabled: !!p.gstEnabled,
+        gstRate: p.gstRate,
+        gstAmount: p.gstAmount,
+        tdsEnabled: !!p.tdsEnabled,
+        tdsRate: p.tdsRate,
+        tdsAmount: p.tdsAmount,
+        netReceivable: p.netReceivable,
+        allTimeReceived: p.totalReceived,
+        outstandingReceivable: p.pendingAmount,
+        periodInReceived: inAmt,
+        periodOutPaid: outAmt,
+        periodNetCash: round2(inAmt - outAmt),
+        estimatedGrossMargin: estimatedMargin,
+        inTransactions: inList,
+        outTransactions: outList,
+      };
+    });
+
+    const contractValueExGst = round2(selectedProjects.reduce((sum, p) => sum + (parseFloat(p.totalAmount) || 0), 0));
+    const totalGstAmount = round2(selectedProjects.reduce((sum, p) => sum + p.gstAmount, 0));
+    const totalTdsAmount = round2(selectedProjects.reduce((sum, p) => sum + p.tdsAmount, 0));
+    const totalNetReceivable = round2(selectedProjects.reduce((sum, p) => sum + p.netReceivable, 0));
+    const outstandingReceivables = round2(selectedProjects.reduce((sum, p) => sum + p.pendingAmount, 0));
+
+    // Only compute Accrual Gross Margin on All Dates, explicitly excluding GST & warning on overheads
+    const estimatedProjectMargin = periodMode === 'all'
+      ? round2(contractValueExGst - totalOutPaid)
+      : null;
+
+    res.json({
+      generatedAtIst: new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' }),
+      client: {
+        _id: clientDoc._id,
+        clientName: clientDoc.clientName,
+        companyName: clientDoc.companyName || clientDoc.clientName,
+        contactPerson: clientDoc.contactPerson || '',
+        phone: clientDoc.phone || '',
+        email: clientDoc.email || '',
+        gstin: clientDoc.gstin || '',
+        address: clientDoc.address || '',
+      },
+      filters: {
+        projectScope,
+        selectedProjectCount: selectedProjects.length,
+        periodMode,
+        month: monthParam,
+        from: fromParam,
+        to: toParam,
+        includesUnlinkedExpenses: projectScope === 'all' && req.query.includeUnlinked !== 'false',
+      },
+      summary: {
+        totalInReceived,
+        totalLinkedOutPaid,
+        unlinkedOutPaid: unlinkedOutTotal,
+        totalOutPaid,
+        netCashBalance,
+        contractValueExGst,
+        totalGstAmount,
+        totalTdsAmount,
+        totalNetReceivable,
+        outstandingReceivables,
+        estimatedProjectMargin,
+        marginNote: periodMode === 'all'
+          ? 'Accrual Gross Margin = Contract Value (Ex-GST) minus Recorded Project & Client OUT Slips. Excludes indirect agency overheads, salaries, GST liabilities, and unrecorded payables.'
+          : 'Estimated Project Margin is omitted on Month / Custom Date Range views so partial cash timing does not misrepresent profitability. Net Cash Balance reflects actual Cash IN minus Recorded OUT in the selected period.',
+      },
+      projects: projectBreakdowns,
+      inTransactions,
+      outTransactions: [
+        ...projectBreakdowns.flatMap((pb) => pb.outTransactions),
+        ...unlinkedOutTransactions,
+      ],
+      unlinkedOutTransactions,
+    });
+  } catch (err) {
+    console.error('[Accounts] client statement error:', err);
     res.status(500).json({ message: err.message });
   }
 });

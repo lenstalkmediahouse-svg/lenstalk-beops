@@ -5,7 +5,8 @@
  */
 const express = require('express');
 const router = express.Router();
-const { authenticate, restrictTo } = require('../../middleware/auth');
+const { authenticate, restrictTo, hasInfluencerModuleAccess, getValidatedUserModules } = require('../../middleware/auth');
+const Client = require('../clients/client.model');
 const getModel = require('../generic/generic.model');
 const auditLog = require('../../middleware/auditLogger');
 const { assertAssigneesEligible } = require('../employees/employee.eligibility');
@@ -194,37 +195,102 @@ router.delete('/task-approvals/:id', authenticate, async (req, res) => {
 
 // ────────────────────────────────────────────────
 // SHOOT CAMPAIGNS  /api/shoot-campaigns
+// Strictly role-protected & stripped of confidential agencyFee / internalFinancialNotes
 // ────────────────────────────────────────────────
+const SHOOT_CAMP_ALLOWED_ROLES = new Set([
+  'super_admin', 'admin', 'operations_head', 'smm', 'employee', 'cinematographer',
+]);
+const SHOOT_CONFIDENTIAL_KEYS = ['agencyFee', 'agencyCommission', 'clientBillingAmount', 'agencyMarkup', 'agencyMargin', 'internalFinancialNotes'];
+
+function canReadShootCampaigns(user) {
+  if (!user) return false;
+  if (SHOOT_CAMP_ALLOWED_ROLES.has(user.primaryRole) || user.primaryRole === 'client') return true;
+  if (hasInfluencerModuleAccess(user)) return true;
+  const mods = getValidatedUserModules(user);
+  return mods.some((m) => m.startsWith('Operations') || m.startsWith('Employee Workspace') || m === 'Client Portal');
+}
+
+function canWriteShootCampaigns(user) {
+  if (!user) return false;
+  if (['super_admin', 'admin', 'operations_head', 'smm'].includes(user.primaryRole)) return true;
+  if (hasInfluencerModuleAccess(user)) return true;
+  const mods = getValidatedUserModules(user);
+  return mods.some((m) => m.startsWith('Operations'));
+}
+
+function stripShootCampaignFinancials(doc, { isClient = false } = {}) {
+  const o = doc && typeof doc.toObject === 'function' ? doc.toObject() : { ...(doc || {}) };
+  for (const k of SHOOT_CONFIDENTIAL_KEYS) delete o[k];
+  if (isClient) {
+    delete o.agreedPayment;
+    delete o.notes;
+  }
+  return o;
+}
+
 router.get('/shoot-campaigns', authenticate, async (req, res) => {
   try {
+    if (!canReadShootCampaigns(req.user)) {
+      return res.status(403).json({ message: 'Forbidden. Insufficient permissions for shoot campaigns.' });
+    }
     const Model = getShootCampaignsModel();
-    const filter = {};
+    const filter = { isArchived: { $ne: true } };
     if (req.query.shootCode) filter.shootCode = req.query.shootCode;
-    const docs = await Model.find({ ...filter, isArchived: { $ne: true } }).sort({ createdAt: -1 });
-    res.json(docs);
+
+    if (req.user.primaryRole === 'client') {
+      let cDoc = null;
+      if (req.user.linkedClientId) {
+        cDoc = await Client.findOne({ _id: req.user.linkedClientId, isArchived: { $ne: true } }).select('_id name').lean();
+      } else if (req.user.linkedClientName) {
+        const rx = new RegExp(`^${String(req.user.linkedClientName).trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i');
+        const hits = await Client.find({ name: rx, isArchived: { $ne: true } }).select('_id name').limit(2).lean();
+        if (hits.length === 1) cDoc = hits[0];
+      }
+      if (!cDoc) return res.status(403).json({ message: 'Forbidden: Client ownership could not be verified.' });
+      const exactRx = new RegExp(`^${String(cDoc.name || '').trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i');
+      filter.$or = [{ clientId: cDoc._id }, { clientId: { $exists: false }, client: exactRx }, { clientId: null, client: exactRx }];
+      const docs = await Model.find(filter).sort({ createdAt: -1 });
+      return res.json(docs.map((d) => stripShootCampaignFinancials(d, { isClient: true })));
+    }
+
+    const docs = await Model.find(filter).sort({ createdAt: -1 });
+    res.json(docs.map((d) => stripShootCampaignFinancials(d)));
   } catch (err) { res.status(500).json({ message: err.message }); }
 });
 
 router.post('/shoot-campaigns', authenticate, async (req, res) => {
   try {
+    if (!canWriteShootCampaigns(req.user)) {
+      return res.status(403).json({ message: 'Forbidden. Insufficient permissions.' });
+    }
+    if (SHOOT_CONFIDENTIAL_KEYS.some((k) => req.body?.[k] !== undefined)) {
+      return res.status(403).json({ message: 'Confidential agency financial fields cannot be written here.' });
+    }
     const Model = getShootCampaignsModel();
-    const doc = new Model({ ...req.body, createdAt: new Date() });
+    const body = { ...(req.body || {}) };
+    const doc = new Model({ ...body, createdAt: new Date() });
     await doc.save();
-    res.status(201).json(doc);
+    res.status(201).json(stripShootCampaignFinancials(doc));
   } catch (err) { res.status(400).json({ message: err.message }); }
 });
 
 router.post('/shoot-campaigns/bulk', authenticate, async (req, res) => {
   // Bulk upsert campaigns for a shoot. Always archives old then inserts new — never hard-deletes.
   try {
+    if (!canWriteShootCampaigns(req.user)) {
+      return res.status(403).json({ message: 'Forbidden. Insufficient permissions.' });
+    }
     const Model = getShootCampaignsModel();
     const { shootCode, campaigns } = req.body;
     if (!shootCode) return res.status(400).json({ message: 'shootCode is required.' });
     // Zero Data Loss: always soft-archive old campaigns, never hard-delete
     await Model.updateMany({ shootCode }, { isArchived: true, archivedAt: new Date() });
-    if (campaigns && campaigns.length > 0) {
-      const inserted = await Model.insertMany(campaigns.map(c => ({ ...c, shootCode })));
-      return res.json(inserted);
+    if (Array.isArray(campaigns) && campaigns.length > 0) {
+      if (campaigns.some((c) => SHOOT_CONFIDENTIAL_KEYS.some((k) => c?.[k] !== undefined))) {
+        return res.status(403).json({ message: 'Confidential agency financial fields cannot be written here.' });
+      }
+      const inserted = await Model.insertMany(campaigns.map(c => ({ ...stripShootCampaignFinancials(c), shootCode })));
+      return res.json(inserted.map((d) => stripShootCampaignFinancials(d)));
     }
     res.json([]);
   } catch (err) { res.status(400).json({ message: err.message }); }
@@ -232,15 +298,24 @@ router.post('/shoot-campaigns/bulk', authenticate, async (req, res) => {
 
 router.patch('/shoot-campaigns/:id', authenticate, async (req, res) => {
   try {
+    if (!canWriteShootCampaigns(req.user)) {
+      return res.status(403).json({ message: 'Forbidden. Insufficient permissions.' });
+    }
+    if (SHOOT_CONFIDENTIAL_KEYS.some((k) => req.body?.[k] !== undefined)) {
+      return res.status(403).json({ message: 'Confidential agency financial fields cannot be written here.' });
+    }
     const Model = getShootCampaignsModel();
-    const doc = await Model.findByIdAndUpdate(req.params.id, req.body, { new: true });
+    const doc = await Model.findByIdAndUpdate(req.params.id, stripShootCampaignFinancials(req.body), { new: true });
     if (!doc) return res.status(404).json({ message: 'Shoot campaign not found.' });
-    res.json(doc);
+    res.json(stripShootCampaignFinancials(doc));
   } catch (err) { res.status(400).json({ message: err.message }); }
 });
 
 router.delete('/shoot-campaigns/:id', authenticate, async (req, res) => {
   try {
+    if (!canWriteShootCampaigns(req.user)) {
+      return res.status(403).json({ message: 'Forbidden. Insufficient permissions.' });
+    }
     const Model = getShootCampaignsModel();
     if (req.query.permanent === 'true') {
       // ZERO DATA LOSS — Permanent delete: SUPER ADMIN ONLY
