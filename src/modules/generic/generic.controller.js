@@ -1,6 +1,42 @@
 
+const mongoose = require('mongoose');
 const getModel = require('./generic.model');
+const Client = require('../clients/client.model');
 const auditLog = require('../../middleware/auditLogger');
+
+function escRegex(str) {
+  return String(str || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+async function resolveClientScope(user) {
+  if (!user || user.primaryRole !== 'client') return null;
+  let cDoc = null;
+  if (user.linkedClientId && mongoose.isValidObjectId(user.linkedClientId)) {
+    cDoc = await Client.findOne({ _id: user.linkedClientId, isArchived: { $ne: true } }).select('_id name').lean();
+  } else if (user.linkedClientName && String(user.linkedClientName).trim()) {
+    const rx = new RegExp(`^${escRegex(String(user.linkedClientName).trim())}$`, 'i');
+    const hits = await Client.find({ name: rx, isArchived: { $ne: true } }).select('_id name').limit(2).lean();
+    if (hits.length === 1) cDoc = hits[0];
+  }
+  if (!cDoc) return { ok: false };
+  const exactRx = new RegExp(`^${escRegex(String(cDoc.name || '').trim())}$`, 'i');
+  const dupCount = await Client.countDocuments({ name: exactRx, isArchived: { $ne: true } });
+  return { ok: true, clientId: cDoc._id, exactRx, nameUnique: dupCount === 1 };
+}
+
+function sanitizeGenericDocForClient(col, doc) {
+  const obj = doc && typeof doc.toObject === 'function' ? doc.toObject() : { ...(doc || {}) };
+  if (col === 'lenstalk_ads_v1') {
+    delete obj.actualSpend;
+    delete obj.notes;
+  }
+  if (['lenstalk_influencer_manual_v1', 'lenstalk_influencer_edits_v1'].includes(col)) {
+    delete obj.agencyFee;
+    delete obj.agreedPayment;
+    delete obj.notes;
+  }
+  return obj;
+}
 
 /**
  * CONFIRMED PERMISSION RULES (2026-06-14):
@@ -39,7 +75,29 @@ exports.getAll = async (req, res) => {
       }
     }
 
+    // Verified client scoping on client-readable generic collections
+    const CLIENT_SCOPED_MODULES = [
+      'lenstalk_ads_v1', 'lenstalk_reports_v1', 'content_tasks',
+      'shoot_campaigns', 'lenstalk_influencer_manual_v1', 'lenstalk_influencer_edits_v1',
+    ];
+    if (req.user?.primaryRole === 'client' && CLIENT_SCOPED_MODULES.includes(req.params.module)) {
+      const scope = await resolveClientScope(req.user);
+      if (!scope?.ok) {
+        return res.status(403).json({ message: 'Forbidden: Client ownership could not be verified cleanly.' });
+      }
+      if (req.params.module === 'lenstalk_reports_v1') {
+        query.status = 'published';
+      }
+      query.$or = [
+        { clientId: scope.clientId },
+        ...(scope.nameUnique ? [{ clientId: { $in: [null, ''] }, client: scope.exactRx }, { clientId: { $exists: false }, client: scope.exactRx }] : []),
+      ];
+    }
+
     const data = await Model.find(query);
+    if (req.user?.primaryRole === 'client') {
+      return res.status(200).json(data.map((d) => sanitizeGenericDocForClient(req.params.module, d)));
+    }
     res.status(200).json(data);
   } catch (error) {
     res.status(500).json({ message: error.message });
@@ -51,6 +109,16 @@ exports.getById = async (req, res) => {
     const Model = getModel(req.params.module);
     const doc = await Model.findById(req.params.id);
     if (!doc) return res.status(404).json({ message: 'Not found' });
+    if (req.user?.primaryRole === 'client') {
+      const scope = await resolveClientScope(req.user);
+      if (!scope?.ok) return res.status(403).json({ message: 'Forbidden.' });
+      const ownedById = doc.clientId && String(doc.clientId) === String(scope.clientId);
+      const ownedByName = !doc.clientId && scope.nameUnique && scope.exactRx.test(String(doc.client || '').trim());
+      if (!ownedById && !ownedByName) {
+        return res.status(403).json({ message: 'Forbidden: Record belongs to another client.' });
+      }
+      return res.status(200).json(sanitizeGenericDocForClient(req.params.module, doc));
+    }
     res.status(200).json(doc);
   } catch (error) {
     res.status(500).json({ message: error.message });

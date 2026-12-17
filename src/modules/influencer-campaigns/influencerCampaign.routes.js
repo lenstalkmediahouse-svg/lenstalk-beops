@@ -1,10 +1,120 @@
 const express = require('express');
+const mongoose = require('mongoose');
 const rateLimit = require('express-rate-limit');
 const router = express.Router();
 const InfluencerCampaign = require('./influencerCampaign.model');
-const { authenticate, restrictTo } = require('../../middleware/auth');
+const Client = require('../clients/client.model');
+const { authenticate, restrictTo, requireInfluencerAccess, hasInfluencerModuleAccess } = require('../../middleware/auth');
 const getGenericModel = require('../generic/generic.model');
 const auditLog = require('../../middleware/auditLogger');
+
+function escapeRegex(str) {
+  return String(str || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+async function resolveVerifiedClientOwnership(user) {
+  if (!user || user.primaryRole !== 'client') return { ok: false, message: 'Forbidden.' };
+  let clientDoc = null;
+  if (user.linkedClientId && mongoose.isValidObjectId(user.linkedClientId)) {
+    clientDoc = await Client.findOne({ _id: user.linkedClientId, isArchived: { $ne: true } })
+      .select('_id name status')
+      .lean();
+  } else if (user.linkedClientName && String(user.linkedClientName).trim()) {
+    const exactRegex = new RegExp(`^${escapeRegex(String(user.linkedClientName).trim())}$`, 'i');
+    const matches = await Client.find({ name: exactRegex, isArchived: { $ne: true } })
+      .select('_id name status')
+      .limit(2)
+      .lean();
+    if (matches.length !== 1) {
+      return { ok: false, message: 'Ambiguous or missing client ownership mapping.' };
+    }
+    clientDoc = matches[0];
+  }
+  if (!clientDoc) {
+    return { ok: false, message: 'Client account has no verified active client profile.' };
+  }
+  const exactName = String(clientDoc.name || '').trim();
+  const exactRegex = exactName ? new RegExp(`^${escapeRegex(exactName)}$`, 'i') : null;
+  const sameNameCount = exactRegex
+    ? await Client.countDocuments({ name: exactRegex, isArchived: { $ne: true } })
+    : 0;
+
+  return {
+    ok: true,
+    clientId: clientDoc._id,
+    exactName,
+    exactRegex,
+    nameUnique: sameNameCount === 1,
+  };
+}
+
+function isCampaignOwnedByClient(campaign, ownership) {
+  if (!campaign || !ownership?.ok) return false;
+  if (campaign.clientId) {
+    return String(campaign.clientId) === String(ownership.clientId);
+  }
+  if (!ownership.nameUnique || !ownership.exactRegex) {
+    return false;
+  }
+  return ownership.exactRegex.test(String(campaign.client || '').trim());
+}
+
+function sanitizeCampaignForClient(campaign) {
+  const c = campaign && typeof campaign.toObject === 'function' ? campaign.toObject() : { ...(campaign || {}) };
+  return {
+    _id: c._id,
+    campaignName: c.campaignName,
+    client: c.client,
+    engagementRole: c.engagementRole,
+    brandType: c.brandType,
+    category: c.category,
+    niche: c.niche,
+    influencerNiche: c.influencerNiche,
+    influencerNiches: Array.isArray(c.influencerNiches) ? c.influencerNiches : [],
+    platforms: Array.isArray(c.platforms) ? c.platforms : [],
+    deliverables: c.deliverables,
+    fromDate: c.fromDate,
+    toDate: c.toDate,
+    linkDeadline: c.linkDeadline,
+    status: c.status,
+    createdAt: c.createdAt,
+    influencers: (Array.isArray(c.influencers) ? c.influencers : []).map((inf) => ({
+      _id: inf._id,
+      name: inf.name,
+      platform: inf.platform,
+      platforms: inf.platforms || [],
+      handle: inf.handle,
+      handles: inf.handles || {},
+      followers: inf.followers || {},
+      profileLinks: inf.profileLinks || {},
+      totalFollowers: inf.totalFollowers || '',
+      niche: inf.niche || '',
+      niches: inf.niches || [],
+      categories: inf.categories || [],
+      status: inf.status,
+      addedAt: inf.addedAt,
+    })),
+    registrations: [],
+  };
+}
+
+async function resolveClientIdForCampaignWrite({ clientId, clientName }) {
+  if (clientId && mongoose.isValidObjectId(clientId)) {
+    const found = await Client.findOne({ _id: clientId, isArchived: { $ne: true } }).select('_id name').lean();
+    if (found) return { clientId: found._id, client: clientName || found.name };
+  }
+  const cleanName = String(clientName || '').trim();
+  if (cleanName) {
+    const matches = await Client.find({ name: new RegExp(`^${escapeRegex(cleanName)}$`, 'i'), isArchived: { $ne: true } })
+      .select('_id name')
+      .limit(2)
+      .lean();
+    if (matches.length === 1) {
+      return { clientId: matches[0]._id, client: cleanName };
+    }
+  }
+  return { clientId: null, client: cleanName };
+}
 
 // Rate limiter for public registration (5 per hour per IP)
 const registerLimiter = rateLimit({
@@ -90,13 +200,63 @@ router.post('/public/:id/register', registerLimiter, async (req, res) => {
   }
 });
 
+// ─── AUTHENTICATED (HR Report Auto-Fill ONLY): Minimal read-only summary ───────
+// Declared BEFORE /:id so 'hr-summary' is never matched as an :id param.
+// Never exposes financials, agency fees, notes, or applicant PII.
+router.get('/hr-summary', authenticate, restrictTo('super_admin', 'admin', 'hr', 'operations_head'), async (req, res) => {
+  try {
+    const campaigns = await InfluencerCampaign.find({ isArchived: { $ne: true } })
+      .sort({ createdAt: -1 })
+      .select('campaignName brandType status fromDate toDate influencers.status')
+      .lean();
+    const summary = campaigns.map((c) => {
+      const infs = Array.isArray(c.influencers) ? c.influencers : [];
+      return {
+        _id: c._id,
+        campaignName: c.campaignName || '',
+        brandType: c.brandType || '',
+        status: c.status || 'planning',
+        fromDate: c.fromDate || null,
+        toDate: c.toDate || null,
+        creatorsCount: infs.length,
+        postsLive: infs.filter((i) => i.status === 'active' || i.status === 'completed').length,
+      };
+    });
+    res.json(summary);
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
+});
+
 // ─── AUTHENTICATED: Get all campaigns ─────────────────────────────────────────
-router.get('/', authenticate, async (req, res) => {
+router.get('/', authenticate, requireInfluencerAccess({ allowClientRead: true }), async (req, res) => {
   try {
     const showArchived = req.query.archived === 'true';
+
+    if (req.user.primaryRole === 'client') {
+      if (showArchived) {
+        return res.status(403).json({ message: 'Forbidden: Archived campaigns are restricted.' });
+      }
+      const ownership = await resolveVerifiedClientOwnership(req.user);
+      if (!ownership.ok) {
+        return res.status(403).json({ message: ownership.message });
+      }
+      const query = {
+        isArchived: { $ne: true },
+        $or: [
+          { clientId: ownership.clientId },
+          ...(ownership.nameUnique && ownership.exactRegex
+            ? [{ clientId: null, client: ownership.exactRegex }, { clientId: { $exists: false }, client: ownership.exactRegex }]
+            : []),
+        ],
+      };
+      const campaigns = await InfluencerCampaign.find(query).sort({ createdAt: -1 }).lean();
+      return res.json(campaigns.map(sanitizeCampaignForClient));
+    }
+
     const campaigns = await InfluencerCampaign.find({ isArchived: showArchived })
       .sort({ createdAt: -1 })
-      .select('campaignName client engagementRole brandType platforms status fromDate toDate linkDeadline source shootRef startingPayment notes deliverables influencers registrations createdAt archivedAt influencerNiche influencerNiches');
+      .select('campaignName clientId client engagementRole brandType platforms status fromDate toDate linkDeadline source shootRef startingPayment notes deliverables influencers registrations createdAt archivedAt influencerNiche influencerNiches');
     res.json(campaigns);
   } catch (err) {
     res.status(500).json({ message: err.message });
@@ -104,11 +264,21 @@ router.get('/', authenticate, async (req, res) => {
 });
 
 // ─── AUTHENTICATED: Get single campaign with full detail ──────────────────────
-router.get('/:id', authenticate, async (req, res) => {
+router.get('/:id', authenticate, requireInfluencerAccess({ allowClientRead: true }), async (req, res) => {
   try {
     const campaign = await InfluencerCampaign.findById(req.params.id);
     if (!campaign || campaign.isArchived) {
       return res.status(404).json({ message: 'Campaign not found.' });
+    }
+    if (req.user.primaryRole === 'client') {
+      const ownership = await resolveVerifiedClientOwnership(req.user);
+      if (!ownership.ok || !isCampaignOwnedByClient(campaign, ownership)) {
+        return res.status(403).json({ message: 'Forbidden: You do not have access to this campaign.' });
+      }
+      return res.json(sanitizeCampaignForClient(campaign));
+    }
+    if (!hasInfluencerModuleAccess(req.user)) {
+      return res.status(403).json({ message: 'Forbidden.' });
     }
     res.json(campaign);
   } catch (err) {
@@ -118,18 +288,20 @@ router.get('/:id', authenticate, async (req, res) => {
 });
 
 // ─── AUTHENTICATED: Create new campaign ───────────────────────────────────────
-router.post('/', authenticate, async (req, res) => {
+router.post('/', authenticate, requireInfluencerAccess(), async (req, res) => {
   try {
     const {
-      campaignName, client, engagementRole, brandType, platforms,
+      campaignName, client, clientId, engagementRole, brandType, platforms,
       notes, deliverables, startingPayment, fromDate, toDate, linkDeadline, status, source, shootRef
     } = req.body;
     if (!campaignName?.trim()) {
       return res.status(400).json({ message: 'Campaign name is required.' });
     }
+    const resolvedClient = await resolveClientIdForCampaignWrite({ clientId, clientName: client });
     const campaign = new InfluencerCampaign({
       campaignName:    campaignName.trim(),
-      client:          client?.trim() || '',
+      clientId:        resolvedClient.clientId,
+      client:          resolvedClient.client,
       engagementRole:  engagementRole || 'influencer',
       brandType:       brandType?.trim() || '',
       platforms:       Array.isArray(platforms) ? platforms : [],
@@ -152,11 +324,16 @@ router.post('/', authenticate, async (req, res) => {
 });
 
 // ─── AUTHENTICATED: Update campaign details ────────────────────────────────────
-router.patch('/:id', authenticate, async (req, res) => {
+router.patch('/:id', authenticate, requireInfluencerAccess(), async (req, res) => {
   try {
-    const allowed = ['campaignName', 'client', 'engagementRole', 'brandType', 'category', 'niche', 'influencerNiche', 'influencerNiches', 'platforms', 'notes', 'deliverables', 'startingPayment', 'fromDate', 'toDate', 'linkDeadline', 'status'];
+    const allowed = ['campaignName', 'client', 'clientId', 'engagementRole', 'brandType', 'category', 'niche', 'influencerNiche', 'influencerNiches', 'platforms', 'notes', 'deliverables', 'startingPayment', 'fromDate', 'toDate', 'linkDeadline', 'status'];
     const update = {};
     allowed.forEach(k => { if (req.body[k] !== undefined) update[k] = req.body[k]; });
+    if (req.body.client !== undefined || req.body.clientId !== undefined) {
+      const resolvedClient = await resolveClientIdForCampaignWrite({ clientId: req.body.clientId, clientName: req.body.client });
+      update.clientId = resolvedClient.clientId;
+      update.client = resolvedClient.client;
+    }
     const campaign = await InfluencerCampaign.findByIdAndUpdate(req.params.id, { $set: update }, { new: true });
     if (!campaign) return res.status(404).json({ message: 'Campaign not found.' });
     res.json(campaign);
@@ -166,7 +343,7 @@ router.patch('/:id', authenticate, async (req, res) => {
 });
 
 // ─── AUTHENTICATED: Edit a link registration (name, phone, email, etc.) ───────
-router.patch('/:id/registrations/:regId', authenticate, async (req, res) => {
+router.patch('/:id/registrations/:regId', authenticate, requireInfluencerAccess(), async (req, res) => {
   try {
     const allowed = ['name', 'phone', 'email', 'location', 'totalFollowers', 'currentEngagement', 'quotedRate', 'notes', 'platforms', 'handles', 'followers', 'profileLinks', 'niche', 'niches', 'categories'];
     const updateSet = {};
@@ -184,7 +361,7 @@ router.patch('/:id/registrations/:regId', authenticate, async (req, res) => {
 });
 
 // ─── AUTHENTICATED: Soft-archive or permanently delete campaign ─────────────────
-router.delete('/:id', authenticate, async (req, res) => {
+router.delete('/:id', authenticate, requireInfluencerAccess(), async (req, res) => {
   try {
     if (req.query.permanent === 'true') {
       // ZERO DATA LOSS — Permanent delete: SUPER ADMIN ONLY
@@ -286,7 +463,7 @@ router.delete('/:id/permanent', authenticate, restrictTo('super_admin'), async (
 
 
 // ─── AUTHENTICATED: Add manual influencer entry to campaign ───────────────────
-router.post('/:id/influencers', authenticate, async (req, res) => {
+router.post('/:id/influencers', authenticate, requireInfluencerAccess(), async (req, res) => {
   try {
     const { name, phone, email, location, platform, platforms, handle, handles, followers, profileLinks, totalFollowers, niche, niches, categories, agreedPayment, agencyFee, quotedRate, notes, status } = req.body;
     if (!name?.trim()) return res.status(400).json({ message: 'Influencer name is required.' });
@@ -317,7 +494,7 @@ router.post('/:id/influencers', authenticate, async (req, res) => {
 });
 
 // ─── AUTHENTICATED: Remove manual influencer entry ────────────────────────────
-router.delete('/:id/influencers/:entryId', authenticate, async (req, res) => {
+router.delete('/:id/influencers/:entryId', authenticate, requireInfluencerAccess(), async (req, res) => {
   try {
     const updatedCampaign = await InfluencerCampaign.findByIdAndUpdate(
       req.params.id,
@@ -332,7 +509,7 @@ router.delete('/:id/influencers/:entryId', authenticate, async (req, res) => {
 });
 
 // ─── AUTHENTICATED: Promote link registration → confirmed influencer ──────────
-router.patch('/:id/registrations/:regId/promote', authenticate, async (req, res) => {
+router.patch('/:id/registrations/:regId/promote', authenticate, requireInfluencerAccess(), async (req, res) => {
   try {
     const campaign = await InfluencerCampaign.findById(req.params.id);
     if (!campaign) return res.status(404).json({ message: 'Campaign not found.' });
@@ -382,7 +559,7 @@ router.patch('/:id/registrations/:regId/promote', authenticate, async (req, res)
 });
 
 // ─── AUTHENTICATED: Update registration status (shortlisted / rejected) ──────
-router.patch('/:id/registrations/:regId/status', authenticate, async (req, res) => {
+router.patch('/:id/registrations/:regId/status', authenticate, requireInfluencerAccess(), async (req, res) => {
   try {
     const { status } = req.body; // CRIT-4 FIX: was missing, causing undefined/outer-scope status to be used
     if (!status) return res.status(400).json({ message: 'status is required.' });
@@ -399,7 +576,7 @@ router.patch('/:id/registrations/:regId/status', authenticate, async (req, res) 
 });
 
 // ─── AUTHENTICATED: Delete a registration ─────────────────────────────────────
-router.delete('/:id/registrations/:regId', authenticate, async (req, res) => {
+router.delete('/:id/registrations/:regId', authenticate, requireInfluencerAccess(), async (req, res) => {
   try {
     const updatedCampaign = await InfluencerCampaign.findByIdAndUpdate(
       req.params.id,

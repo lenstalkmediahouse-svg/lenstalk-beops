@@ -176,20 +176,13 @@ const ROLE_PERMISSIONS = {
     PERMISSIONS.REPORT_PUBLISH,
     PERMISSIONS.DOCUMENT_READ,
     PERMISSIONS.DOCUMENT_GENERATE,
-    PERMISSIONS.ADS_READ,
-    PERMISSIONS.CREATOR_READ,
-    PERMISSIONS.INFLUENCER_CAMPAIGN_READ,
     PERMISSIONS.EMPLOYEE_READ,
   ],
 
-  // Unified ads_manager_creators role
+  // Paid Ads Manager (separated from Influencer Management & Campaigns)
   [ROLES.ADS_MANAGER_CREATORS]: [
     PERMISSIONS.ADS_READ,
     PERMISSIONS.ADS_WRITE,
-    PERMISSIONS.CREATOR_READ,
-    PERMISSIONS.CREATOR_WRITE,
-    PERMISSIONS.INFLUENCER_CAMPAIGN_READ,
-    PERMISSIONS.INFLUENCER_CAMPAIGN_WRITE,
     PERMISSIONS.CLIENT_READ,
     PERMISSIONS.SHOOT_READ,
     PERMISSIONS.REPORT_READ,
@@ -229,16 +222,13 @@ const ROLE_PERMISSIONS = {
     PERMISSIONS.REPORT_READ,
   ],
 
-  // SMM — Operations + Ads visibility (brand-scoped by backend query)
+  // SMM — Operations (Without Influencer Campaign) + assigned brand scope
   [ROLES.SMM]: [
     PERMISSIONS.TASK_READ,
     PERMISSIONS.TASK_CREATE,
     PERMISSIONS.TASK_UPDATE,
     PERMISSIONS.CLIENT_READ,
     PERMISSIONS.REPORT_READ,
-    PERMISSIONS.ADS_READ,
-    PERMISSIONS.CREATOR_READ,
-    PERMISSIONS.INFLUENCER_CAMPAIGN_READ,
     PERMISSIONS.SHOOT_READ,
   ],
 
@@ -267,11 +257,11 @@ const ROLE_PERMISSIONS = {
  * This is kept in sync for backend reference and audit purposes.
  */
 const ROLE_NAV_SECTIONS = {
-  [ROLES.SUPER_ADMIN]:          ['dashboard', 'hr', 'operations', 'ads-creators', 'accounts', 'prm', 'employee', 'client', 'admin', 'super-admin'],
-  [ROLES.ADMIN]:                ['dashboard', 'hr', 'operations', 'ads-creators', 'accounts', 'prm', 'employee', 'client', 'admin'],
+  [ROLES.SUPER_ADMIN]:          ['dashboard', 'hr', 'operations', 'ads-manager', 'accounts', 'prm', 'employee', 'client', 'admin', 'super-admin'],
+  [ROLES.ADMIN]:                ['dashboard', 'hr', 'operations', 'ads-manager', 'accounts', 'prm', 'employee', 'client', 'admin'],
   [ROLES.HR]:                   ['dashboard', 'hr', 'employee'],
   [ROLES.OPERATIONS_HEAD]:      ['dashboard', 'operations', 'employee'],
-  [ROLES.ADS_MANAGER_CREATORS]: ['dashboard', 'ads-creators', 'employee'],
+  [ROLES.ADS_MANAGER_CREATORS]: ['dashboard', 'ads-manager', 'employee'],
   [ROLES.EMPLOYEE]:             ['dashboard', 'employee'],
   [ROLES.CINEMATOGRAPHER]:      ['dashboard', 'employee'],
   [ROLES.CLIENT]:               ['client'],

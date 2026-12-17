@@ -59,6 +59,7 @@ const registrationSchema = new mongoose.Schema({
 // ── Main Campaign Schema ───────────────────────────────────────────────────────
 const influencerCampaignSchema = new mongoose.Schema({
   campaignName:    { type: String, required: true, trim: true },
+  clientId:        { type: mongoose.Schema.Types.ObjectId, ref: 'Client', default: null },
   client:          { type: String, trim: true },           // INTERNAL — hidden from influencer
   engagementRole:  { type: String, default: 'influencer' },
   brandType:       { type: String, trim: true },           // Shown to influencer via public form
@@ -82,5 +83,8 @@ const influencerCampaignSchema = new mongoose.Schema({
   influencers:     [influencerEntrySchema],                // Manual influencer entries
   registrations:   [registrationSchema],                   // Public link form submissions
 }, { timestamps: true });
+
+influencerCampaignSchema.index({ clientId: 1 });
+influencerCampaignSchema.index({ isArchived: 1, createdAt: -1 });
 
 module.exports = mongoose.model('InfluencerCampaign', influencerCampaignSchema);

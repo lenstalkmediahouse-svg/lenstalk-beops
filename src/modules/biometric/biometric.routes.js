@@ -2569,6 +2569,92 @@ router.get('/policy', restrictTo('super_admin', 'admin', 'hr'), async (req, res)
         biometricActivatedAt: cfg.biometricActivatedAt || null,
         biometricActivationCutoffUtc: cfg.biometricActivationCutoffUtc || null,
         biometricActivationCutoffIst: cfg.biometricActivationCutoffIst || '',
+        policyVersion: cfg.policyVersion || 1,
+        policyEffectiveFromDateIst: cfg.policyEffectiveFromDateIst || '',
+        policyHistory: Array.isArray(cfg.policyHistory) ? cfg.policyHistory : [],
+      },
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+/**
+ * GET /api/biometric/policy/affected-preview
+ * Read-only preview of post-cutoff biometric Half Day records eligible for 420-min policy reclassification.
+ */
+router.get('/policy/affected-preview', restrictTo('super_admin', 'hr'), async (req, res) => {
+  try {
+    const cfg = await getOrInitGlobalConfig();
+    const minMinutes = Number(req.query.minMinutes || cfg.fullDayMinutes || 420);
+    const maxMinutes = Number(req.query.maxMinutes || 480);
+    const sinceDate = /^\d{4}-\d{2}-\d{2}$/.test(String(req.query.sinceDate || ''))
+      ? String(req.query.sinceDate)
+      : (cfg.biometricActivationCutoffIst ? String(cfg.biometricActivationCutoffIst).slice(0, 10) : '2026-12-14');
+
+    const Att = getGenericModel('attendance_records');
+    const Salary = getGenericModel('salary_slips');
+    const Perf = getGenericModel('employee_performance');
+
+    const [attRows, slips, perfs] = await Promise.all([
+      Att.find({ date: { $gte: sinceDate }, isArchived: { $ne: true } }).sort({ date: 1, employeeName: 1 }).lean(),
+      Salary.find({ isArchived: { $ne: true } }).select('employeeId month status payDate').lean(),
+      Perf.find({ isArchived: { $ne: true } }).select('employeeId month attendanceScore totalScore').lean(),
+    ]);
+
+    const paidSlips = new Set(slips.filter((s) => s.status === 'paid').map((s) => `${String(s.employeeId || '')}|${String(s.month || '')}`));
+    const unpaidSlips = slips.filter((s) => s.status !== 'paid').map((s) => ({ employeeId: String(s.employeeId || ''), month: s.month, status: s.status }));
+
+    const eligible = [];
+    const skippedProtected = [];
+    for (const r of attRows) {
+      let mins = Number(r.elapsedMinutes || 0);
+      if (!mins && r.checkInAt && r.checkOutAt && /^\d{1,2}:\d{2}/.test(r.checkInAt) && /^\d{1,2}:\d{2}/.test(r.checkOutAt)) {
+        const [ih, im] = r.checkInAt.split(':').map(Number);
+        const [oh, om] = r.checkOutAt.split(':').map(Number);
+        let d = (oh * 60 + om) - (ih * 60 + im);
+        if (d < 0) d += 1440;
+        mins = d;
+      }
+      if (mins < minMinutes || mins >= maxMinutes) continue;
+
+      const ym = String(r.date || '').slice(0, 7);
+      const hasPaidSlip = paidSlips.has(`${String(r.employeeId || '')}|${ym}`);
+      const reasons = [];
+      if (r.status !== 'half_day') reasons.push(`status=${r.status} (not half_day)`);
+      if (r.source !== 'biometric') reasons.push(`source=${r.source}`);
+      if (r.isManualOverride === true) reasons.push('HR manual override');
+      if (r.isFinalized === true) reasons.push('attendance finalized');
+      if (hasPaidSlip) reasons.push('finalized/paid salary slip');
+
+      const entry = {
+        _id: r._id,
+        date: r.date,
+        employeeId: r.employeeId,
+        employeeCode: r.employeeCode,
+        employeeName: r.employeeName,
+        checkInAt: r.checkInAt,
+        checkOutAt: r.checkOutAt,
+        elapsedMinutes: mins,
+        status: r.status,
+        source: r.source,
+      };
+      if (reasons.length === 0) eligible.push(entry);
+      else skippedProtected.push({ ...entry, skipReasons: reasons });
+    }
+
+    res.json({
+      success: true,
+      data: {
+        sinceDate,
+        minMinutes,
+        maxMinutes,
+        eligibleCount: eligible.length,
+        skippedCount: skippedProtected.length,
+        eligible,
+        skippedProtected,
+        unpaidSlipsFlagged: unpaidSlips,
+        savedPerformanceFlagged: perfs.map((p) => ({ employeeId: String(p.employeeId || ''), month: p.month })),
       },
     });
   } catch (err) {
@@ -2640,14 +2726,19 @@ router.post('/activate-production', restrictTo('super_admin'), async (req, res) 
 
 /**
  * PATCH /api/biometric/policy
- * Super Admin ONLY: updates FILO & sync thresholds without touching code or reinstalling Windows Agent.
- * Recalculates shadow daily records cleanly; never enables production attendance or disables shadowModeOnly here.
+ * Super Admin ONLY: updates FILO & sync thresholds with effective-date & version safeguard.
+ * Scopes automatic recalculation strictly to `>= effectiveFromDateIst` (defaults to today IST)
+ * so past attendance records are never unintentionally altered.
  */
 router.patch('/policy', restrictTo('super_admin'), async (req, res) => {
   try {
     const body = req.body || {};
     const cfg = await getOrInitGlobalConfig();
+    const todayIst = toIstParts(new Date()).dateStr;
 
+    const standardWorkingMinutes = body.standardWorkingMinutes !== undefined
+      ? Number(body.standardWorkingMinutes)
+      : (cfg.standardWorkingMinutes ?? 480);
     const fullDayMinutes = body.fullDayMinutes !== undefined ? Number(body.fullDayMinutes) : cfg.fullDayMinutes;
     const halfDayMinutes = body.halfDayMinutes !== undefined ? Number(body.halfDayMinutes) : cfg.halfDayMinutes;
     const minCheckoutGapMinutes = body.minCheckoutGapMinutes !== undefined ? Number(body.minCheckoutGapMinutes) : cfg.minCheckoutGapMinutes;
@@ -2656,12 +2747,20 @@ router.patch('/policy', restrictTo('super_admin'), async (req, res) => {
     const heartbeatIntervalSeconds = body.heartbeatIntervalSeconds !== undefined ? Number(body.heartbeatIntervalSeconds) : cfg.heartbeatIntervalSeconds;
     const dashboardRefreshSeconds = body.dashboardRefreshSeconds !== undefined ? Number(body.dashboardRefreshSeconds) : cfg.dashboardRefreshSeconds;
     const timezone = body.timezone !== undefined ? String(body.timezone).trim() : cfg.timezone;
+    const requestedEffectiveDate = body.effectiveFromDateIst !== undefined ? String(body.effectiveFromDateIst).trim() : '';
+    const effectiveFromDateIst = requestedEffectiveDate || todayIst;
 
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(effectiveFromDateIst)) {
+      return res.status(400).json({ success: false, message: 'effectiveFromDateIst must be YYYY-MM-DD.' });
+    }
     if (!Number.isFinite(halfDayMinutes) || halfDayMinutes < 30 || halfDayMinutes > 720) {
       return res.status(400).json({ success: false, message: 'halfDayMinutes must be between 30 and 720 minutes.' });
     }
     if (!Number.isFinite(fullDayMinutes) || fullDayMinutes < halfDayMinutes || fullDayMinutes > 960) {
       return res.status(400).json({ success: false, message: 'fullDayMinutes must be >= halfDayMinutes and <= 960 minutes.' });
+    }
+    if (!Number.isFinite(standardWorkingMinutes) || standardWorkingMinutes < fullDayMinutes || standardWorkingMinutes > 960) {
+      return res.status(400).json({ success: false, message: 'standardWorkingMinutes must be >= fullDayMinutes and <= 960 minutes.' });
     }
     if (!Number.isFinite(minCheckoutGapMinutes) || minCheckoutGapMinutes < 0 || minCheckoutGapMinutes > 240) {
       return res.status(400).json({ success: false, message: 'minCheckoutGapMinutes must be between 0 and 240 minutes.' });
@@ -2679,6 +2778,37 @@ router.patch('/policy', restrictTo('super_admin'), async (req, res) => {
       return res.status(400).json({ success: false, message: 'dashboardRefreshSeconds must be between 5 and 300 seconds.' });
     }
 
+    const history = Array.isArray(cfg.policyHistory) ? [...cfg.policyHistory] : [];
+    if (history.length === 0) {
+      history.push({
+        version: 1,
+        effectiveFromDateIst: (cfg.biometricActivationCutoffIst || '2026-12-14').slice(0, 10),
+        standardWorkingMinutes: cfg.standardWorkingMinutes ?? 480,
+        fullDayMinutes: cfg.fullDayMinutes ?? 480,
+        halfDayMinutes: cfg.halfDayMinutes ?? 240,
+        minCheckoutGapMinutes: cfg.minCheckoutGapMinutes ?? 30,
+        debounceMinutes: cfg.debounceMinutes ?? 2,
+        updatedAt: cfg.updatedAt || new Date(),
+        updatedByName: 'System Baseline',
+        note: 'Initial baseline policy before versioned update',
+      });
+    }
+
+    const nextVersion = Math.max(...history.map((h) => Number(h.version || 0)), Number(cfg.policyVersion || 1)) + 1;
+    history.push({
+      version: nextVersion,
+      effectiveFromDateIst,
+      standardWorkingMinutes,
+      fullDayMinutes,
+      halfDayMinutes,
+      minCheckoutGapMinutes,
+      debounceMinutes,
+      updatedAt: new Date(),
+      updatedByName: req.user.name || req.user.loginId || 'Super Admin',
+      note: String(body.policyNote || `Updated Present threshold to ${fullDayMinutes}m (Standard ${standardWorkingMinutes}m)`).slice(0, 300),
+    });
+
+    cfg.standardWorkingMinutes = standardWorkingMinutes;
     cfg.fullDayMinutes = fullDayMinutes;
     cfg.halfDayMinutes = halfDayMinutes;
     cfg.minCheckoutGapMinutes = minCheckoutGapMinutes;
@@ -2687,6 +2817,9 @@ router.patch('/policy', restrictTo('super_admin'), async (req, res) => {
     cfg.heartbeatIntervalSeconds = heartbeatIntervalSeconds;
     cfg.dashboardRefreshSeconds = dashboardRefreshSeconds;
     cfg.timezone = timezone || 'Asia/Kolkata';
+    cfg.policyVersion = nextVersion;
+    cfg.policyEffectiveFromDateIst = effectiveFromDateIst;
+    cfg.policyHistory = history;
     cfg.updatedBy = req.user._id;
     await cfg.save();
 
@@ -2699,14 +2832,17 @@ router.patch('/policy', restrictTo('super_admin'), async (req, res) => {
     const devices = await BiometricDevice.find({ isArchived: false }).lean();
     let recalculatedDays = 0;
     for (const d of devices) {
-      const recalc = await recalculateShadowAttendanceForDevice({ deviceSerial: d.deviceSerial });
+      const recalc = await recalculateShadowAttendanceForDevice({
+        deviceSerial: d.deviceSerial,
+        effectiveFromDateIst,
+      });
       recalculatedDays += recalc.shadowDaysUpdated || 0;
     }
 
     auditLog.write({
       action: 'BIOMETRIC_POLICY_UPDATE',
       actor: req.user.name || req.user.loginId,
-      details: `Updated policy: full=${fullDayMinutes}m, half=${halfDayMinutes}m, gap=${minCheckoutGapMinutes}m, debounce=${debounceMinutes}m, sync=${syncIntervalSeconds}s, refresh=${dashboardRefreshSeconds}s (recalculated ${recalculatedDays} shadow day(s))`,
+      details: `Updated policy v${nextVersion} (effective ${effectiveFromDateIst}): standard=${standardWorkingMinutes}m, present=${fullDayMinutes}m, half=${halfDayMinutes}m, gap=${minCheckoutGapMinutes}m, debounce=${debounceMinutes}m, sync=${syncIntervalSeconds}s, refresh=${dashboardRefreshSeconds}s (recalculated ${recalculatedDays} day(s) >= ${effectiveFromDateIst})`,
       module: 'Biometric',
       ip: getClientIp(req),
     });
@@ -2717,6 +2853,9 @@ router.patch('/policy', restrictTo('super_admin'), async (req, res) => {
         ...normalizePolicy(cfg),
         shadowModeOnly: cfg.shadowModeOnly !== false,
         biometricAttendanceEnabled: cfg.biometricAttendanceEnabled === true,
+        policyVersion: cfg.policyVersion,
+        policyEffectiveFromDateIst: cfg.policyEffectiveFromDateIst,
+        policyHistory: cfg.policyHistory,
         recalculatedDays,
       },
     });

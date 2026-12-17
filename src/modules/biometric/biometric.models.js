@@ -285,6 +285,9 @@ const biometricShadowDailySchema = new mongoose.Schema(
     hasHrManualOverride: { type: Boolean, default: false },
     wouldConflictWithManualOverride: { type: Boolean, default: false },
     rawPunchIds: [{ type: mongoose.Schema.Types.ObjectId, ref: 'RawBiometricPunch' }],
+    appliedPolicyVersion: { type: Number, default: 1 },
+    appliedFullDayMinutes: { type: Number, default: 420 },
+    appliedStandardWorkingMinutes: { type: Number, default: 480 },
     computedAt: { type: Date, default: Date.now },
   },
   { timestamps: true }
@@ -328,7 +331,8 @@ const biometricConfigSettingsSchema = new mongoose.Schema(
     biometricActivationCutoffUtc: { type: Date, default: null },
     biometricActivationCutoffIst: { type: String, default: '' },
     // Configurable FILO & Sync Policy Defaults
-    fullDayMinutes: { type: Number, default: 480 },
+    standardWorkingMinutes: { type: Number, default: 480 },
+    fullDayMinutes: { type: Number, default: 420 },
     halfDayMinutes: { type: Number, default: 240 },
     minCheckoutGapMinutes: { type: Number, default: 30 },
     debounceMinutes: { type: Number, default: 2 },
@@ -336,6 +340,22 @@ const biometricConfigSettingsSchema = new mongoose.Schema(
     heartbeatIntervalSeconds: { type: Number, default: 15 },
     dashboardRefreshSeconds: { type: Number, default: 15 },
     timezone: { type: String, default: 'Asia/Kolkata' },
+    policyVersion: { type: Number, default: 2 },
+    policyEffectiveFromDateIst: { type: String, default: '' },
+    policyHistory: [
+      {
+        version: { type: Number, required: true },
+        effectiveFromDateIst: { type: String, required: true },
+        standardWorkingMinutes: { type: Number, default: 480 },
+        fullDayMinutes: { type: Number, required: true },
+        halfDayMinutes: { type: Number, default: 240 },
+        minCheckoutGapMinutes: { type: Number, default: 30 },
+        debounceMinutes: { type: Number, default: 2 },
+        updatedAt: { type: Date, default: Date.now },
+        updatedByName: { type: String, default: '' },
+        note: { type: String, default: '' },
+      },
+    ],
     // Automatic 7 PM IST Absent Marking & Missed-Run Recovery
     autoAbsentEnabled: { type: Boolean, default: true },
     autoAbsentCutoffHourIst: { type: Number, default: 19 },

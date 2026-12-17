@@ -1,7 +1,7 @@
 const express = require('express');
 const router = express.Router({ mergeParams: true });
 const genericController = require('./generic.controller');
-const { authenticate } = require('../../middleware/auth');
+const { authenticate, getValidatedUserModules } = require('../../middleware/auth');
 const auditLog = require('../../middleware/auditLogger');
 const { assertAssigneesEligible } = require('../employees/employee.eligibility');
 
@@ -26,20 +26,22 @@ async function operationalAssignmentGuard(req, res, next) {
 // H-4 FIX: Collection-level role allowlist.
 // Defines which roles can access which collections.
 // Anything not listed here is restricted to admin/super_admin only.
+const OPS_MODULES = ['Operations (With Influencer Campaign)', 'Operations (Without Influencer Campaign)', 'Operations'];
+
 const COLLECTION_ACCESS = {
   // Shared read-write collections (Ops + Admin)
-  content_tasks:              ['super_admin', 'admin', 'operations_head', 'hr', 'ads_manager_creators', 'employee', 'cinematographer', 'client', 'smm', 'Operations', 'HR System', 'Ads & Creators'],
-  gear_requests:              ['super_admin', 'admin', 'operations_head', 'employee', 'cinematographer', 'Operations', 'Employee Workspace (With My Shoots)'],
-  task_approvals:             ['super_admin', 'admin', 'operations_head', 'hr', 'employee', 'cinematographer', 'smm', 'Operations', 'HR System'],
-  shoot_campaigns:            ['super_admin', 'admin', 'operations_head', 'ads_manager_creators', 'client', 'Operations', 'Ads & Creators'],
+  content_tasks:              ['super_admin', 'admin', 'operations_head', 'hr', 'ads_manager_creators', 'employee', 'cinematographer', 'client', 'smm', ...OPS_MODULES, 'HR System', 'Ads Manager'],
+  gear_requests:              ['super_admin', 'admin', 'operations_head', 'employee', 'cinematographer', ...OPS_MODULES, 'Employee Workspace (With My Shoots)'],
+  task_approvals:             ['super_admin', 'admin', 'operations_head', 'hr', 'employee', 'cinematographer', 'smm', ...OPS_MODULES, 'HR System'],
+  shoot_campaigns:            ['super_admin', 'admin', 'operations_head', 'client', ...OPS_MODULES],
 
   // Equipment & Shoots
-  lenstalk_shoots_v1:         ['super_admin', 'admin', 'operations_head', 'hr', 'employee', 'cinematographer', 'smm', 'Operations', 'HR System'],
-  lenstalk_equipment_v1:      ['super_admin', 'admin', 'operations_head', 'hr', 'employee', 'cinematographer', 'Operations', 'HR System'],
+  lenstalk_shoots_v1:         ['super_admin', 'admin', 'operations_head', 'hr', 'employee', 'cinematographer', 'smm', ...OPS_MODULES, 'HR System'],
+  lenstalk_equipment_v1:      ['super_admin', 'admin', 'operations_head', 'hr', 'employee', 'cinematographer', ...OPS_MODULES, 'HR System'],
 
   // HR Documents (HR + Admin only)
   lenstalk_hr_documents_v1:   ['super_admin', 'admin', 'hr', 'HR System'],
-  lenstalk_freelancers_v1:    ['super_admin', 'admin', 'hr', 'operations_head', 'HR System', 'Operations'],
+  lenstalk_freelancers_v1:    ['super_admin', 'admin', 'hr', 'operations_head', 'HR System', ...OPS_MODULES],
   lenstalk_hiring_v1:         ['super_admin', 'admin', 'hr', 'HR System'],
 
   // DPR & Leave Request collections — used by Archive Vault (HR/Admin only)
@@ -52,18 +54,20 @@ const COLLECTION_ACCESS = {
   lenstalk_holidays_v1:       ['super_admin', 'admin', 'hr', 'operations_head', 'employee', 'cinematographer', 'ads_manager_creators', 'smm', 'HR System'],
 
   // Ops modules — smm can read reports/tasks for their assigned brands (brand filter applied in controller)
-  lenstalk_reports_v1:        ['super_admin', 'admin', 'operations_head', 'hr', 'ads_manager_creators', 'client', 'smm', 'Operations', 'Ads & Creators'],
-  lenstalk_ads_v1:            ['super_admin', 'admin', 'ads_manager_creators', 'client', 'Ads & Creators'],
-  lenstalk_influencers_v1:    ['super_admin', 'admin', 'operations_head', 'ads_manager_creators', 'Ads & Creators'],
-  lenstalk_influencer_niches_v1: ['super_admin', 'admin', 'operations_head', 'ads_manager_creators', 'Ads & Creators'],
-  lenstalk_influencer_categories_v1: ['super_admin', 'admin', 'operations_head', 'ads_manager_creators', 'Ads & Creators'],
+  lenstalk_reports_v1:        ['super_admin', 'admin', 'operations_head', 'hr', 'ads_manager_creators', 'client', 'smm', ...OPS_MODULES, 'Ads Manager'],
+  lenstalk_ads_v1:            ['super_admin', 'admin', 'ads_manager_creators', 'client', 'Ads Manager', 'Ads & Creators'],
+  // Influencer management & campaign taxonomies — STRICTLY restricted to Operations (With Influencer Campaign) / Admin / Super Admin
+  lenstalk_influencers_v1:         ['super_admin', 'admin', 'Operations (With Influencer Campaign)'],
+  lenstalk_influencer_niches_v1:   ['super_admin', 'admin', 'Operations (With Influencer Campaign)'],
+  lenstalk_influencer_categories_v1: ['super_admin', 'admin', 'Operations (With Influencer Campaign)'],
+  lenstalk_engagement_roles_v1:    ['super_admin', 'admin', 'Operations (With Influencer Campaign)'],
   // Client Portal needs READ access to see their own influencer campaigns
-  lenstalk_influencer_manual_v1: ['super_admin', 'admin', 'operations_head', 'ads_manager_creators', 'client', 'Ads & Creators'],
-  lenstalk_influencer_edits_v1:  ['super_admin', 'admin', 'operations_head', 'ads_manager_creators', 'client', 'Ads & Creators'],
+  lenstalk_influencer_manual_v1:   ['super_admin', 'admin', 'Operations (With Influencer Campaign)', 'client'],
+  lenstalk_influencer_edits_v1:    ['super_admin', 'admin', 'Operations (With Influencer Campaign)', 'client'],
   lenstalk_documents_v2:      ['super_admin', 'admin', 'operations_head', 'hr', 'ads_manager_creators', 'Document Generator'],
 
   // OPS & Personal Tasks — smm can read tasks (brand-filtered in controller)
-  lenstalk_ops_tasks_v1:      ['super_admin', 'admin', 'operations_head', 'hr', 'employee', 'cinematographer', 'ads_manager_creators', 'smm', 'sales_executive', 'telecaller', 'Operations', 'HR System', 'Employee Workspace (With My Shoots)', 'Employee Workspace (Without My Shoots)', 'Ads & Creators'],
+  lenstalk_ops_tasks_v1:      ['super_admin', 'admin', 'operations_head', 'hr', 'employee', 'cinematographer', 'ads_manager_creators', 'smm', 'sales_executive', 'telecaller', ...OPS_MODULES, 'HR System', 'Employee Workspace (With My Shoots)', 'Employee Workspace (Without My Shoots)', 'Ads Manager'],
   lenstalk_personal_tasks_v1: ['super_admin', 'admin', 'operations_head', 'hr', 'employee', 'cinematographer', 'ads_manager_creators', 'smm', 'sales_executive', 'telecaller', 'Employee Workspace (With My Shoots)', 'Employee Workspace (Without My Shoots)'],
 
   // Notifications — all authenticated users can read/send relevant notifications
@@ -142,9 +146,21 @@ function collectionRoleCheck(req, res, next) {
     });
   }
 
-  // Check primary role OR any access role
-  const userRoles = [user.primaryRole, ...(user.accessRoles || [])];
-  const hasAccess = allowedRoles.some(r => userRoles.includes(r));
+  // Check primary role OR validated UI modules (never trust arbitrary strings in accessRoles)
+  const validatedModules = getValidatedUserModules(user);
+  // If an ads_manager_creators user was explicitly configured with accessRoles modules, require Ads Manager explicitly for ads
+  const effectiveRoles = [
+    ...(collection === 'lenstalk_ads_v1' && validatedModules.length > 0 ? [] : [user.primaryRole]),
+    ...validatedModules,
+  ];
+  const hasAccess = allowedRoles.some(r => effectiveRoles.includes(r));
+
+  // Client portal users have strictly read-only access on portal collections
+  if (user.primaryRole === 'client' && req.method !== 'GET' && ['lenstalk_ads_v1', 'lenstalk_influencer_manual_v1', 'lenstalk_influencer_edits_v1', 'lenstalk_reports_v1', 'shoot_campaigns'].includes(collection)) {
+    return res.status(403).json({
+      message: `Access denied. Client portal users cannot modify "${collection}".`,
+    });
+  }
 
   if (!hasAccess) {
     return res.status(403).json({
@@ -159,11 +175,13 @@ router.use(authenticate);
 
 // Sensitive collection map: collection name -> { action, module }
 const AUDIT_WRITE_MAP = {
-  lenstalk_hiring_v1:         { action: 'HIRING_UPDATE',      module: 'HR' },
-  lenstalk_influencer_manual_v1: { action: 'CAMPAIGN_UPDATE', module: 'Ads & Creators' },
-  lenstalk_influencer_edits_v1:  { action: 'CAMPAIGN_UPDATE', module: 'Ads & Creators' },
-  lenstalk_ops_tasks_v1:      { action: 'TASK_UPDATE',         module: 'Operations' },
-  lenstalk_notifications_v1:  { action: 'NOTIFICATION_SEND',  module: 'System' },
+  lenstalk_hiring_v1:            { action: 'HIRING_UPDATE',      module: 'HR' },
+  lenstalk_influencers_v1:       { action: 'INFLUENCER_UPDATE',  module: 'Operations' },
+  lenstalk_influencer_manual_v1: { action: 'CAMPAIGN_UPDATE',    module: 'Operations' },
+  lenstalk_influencer_edits_v1:  { action: 'CAMPAIGN_UPDATE',    module: 'Operations' },
+  lenstalk_ads_v1:               { action: 'ADS_UPDATE',         module: 'Ads Manager' },
+  lenstalk_ops_tasks_v1:         { action: 'TASK_UPDATE',        module: 'Operations' },
+  lenstalk_notifications_v1:     { action: 'NOTIFICATION_SEND',  module: 'System' },
 };
 
 // Generic audit middleware: fires for POST/PATCH on watched collections only

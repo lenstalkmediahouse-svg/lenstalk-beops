@@ -121,4 +121,71 @@ const restrictTo = (...roles) => {
   };
 };
 
-module.exports = { authenticate, authorize, restrictTo };
+const SAFE_UI_MODULES = new Set([
+  'HR System',
+  'Operations (With Influencer Campaign)',
+  'Operations (Without Influencer Campaign)',
+  'Operations',
+  'Accounts',
+  'Ads Manager',
+  'Ads & Creators',
+  'Document Generator',
+  'Employee Workspace (With My Shoots)',
+  'Employee Workspace (Without My Shoots)',
+  'Client Portal',
+  'PRM',
+  'Sales',
+  'Sales Head',
+  'Admin',
+  'Super Admin',
+]);
+
+function getValidatedUserModules(user) {
+  if (!user || !Array.isArray(user.accessRoles)) return [];
+  return user.accessRoles.filter((r) => SAFE_UI_MODULES.has(r));
+}
+
+function hasInfluencerModuleAccess(user) {
+  if (!user) return false;
+  if (['super_admin', 'admin'].includes(user.primaryRole)) return true;
+  const mods = getValidatedUserModules(user);
+  return mods.includes('Operations (With Influencer Campaign)');
+}
+
+function hasAdsManagerModuleAccess(user) {
+  if (!user) return false;
+  if (['super_admin', 'admin'].includes(user.primaryRole)) return true;
+  const mods = getValidatedUserModules(user);
+  if (mods.length > 0) {
+    return mods.includes('Ads Manager') || mods.includes('Ads & Creators');
+  }
+  return user.primaryRole === 'ads_manager_creators';
+}
+
+function requireInfluencerAccess({ allowClientRead = false } = {}) {
+  return (req, res, next) => {
+    if (!req.user) {
+      return res.status(401).json({ message: 'Not authenticated.' });
+    }
+    if (hasInfluencerModuleAccess(req.user)) {
+      return next();
+    }
+    if (allowClientRead && req.user.primaryRole === 'client' && req.method === 'GET') {
+      return next();
+    }
+    return res.status(403).json({
+      message: 'Forbidden. Operations (With Influencer Campaign) access is required.',
+    });
+  };
+}
+
+module.exports = {
+  authenticate,
+  authorize,
+  restrictTo,
+  SAFE_UI_MODULES,
+  getValidatedUserModules,
+  hasInfluencerModuleAccess,
+  hasAdsManagerModuleAccess,
+  requireInfluencerAccess,
+};

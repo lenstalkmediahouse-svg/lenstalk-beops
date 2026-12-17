@@ -13,11 +13,12 @@ const { evaluateBiometricEligibilityForPunch } = require('../employees/employee.
 const IST_OFFSET_MS = 330 * 60 * 1000; // Asia/Kolkata (+05:30)
 
 const DEFAULT_ATTENDANCE_POLICY = {
-  fullDayMinutes: 480,       // 8 hours
-  halfDayMinutes: 240,       // 4 hours
-  minCheckoutGapMinutes: 30, // 30 minutes minimum gap from first check-in
-  debounceMinutes: 2,        // 2 minutes repeated punch debounce
-  syncIntervalSeconds: 300,  // 5 minutes device poll
+  standardWorkingMinutes: 480, // 8 hours standard duty duration
+  fullDayMinutes: 420,         // 7 hours minimum Present eligibility
+  halfDayMinutes: 240,         // 4 hours minimum Half Day eligibility
+  minCheckoutGapMinutes: 30,   // 30 minutes minimum gap from first check-in
+  debounceMinutes: 2,          // 2 minutes repeated punch debounce
+  syncIntervalSeconds: 300,    // 5 minutes device poll
   heartbeatIntervalSeconds: 15,
   dashboardRefreshSeconds: 15,
   timezone: 'Asia/Kolkata',
@@ -27,6 +28,9 @@ function normalizePolicy(rawCfg) {
   const c = rawCfg || {};
   const halfDay = Number.isFinite(Number(c.halfDayMinutes)) ? Math.max(30, Number(c.halfDayMinutes)) : DEFAULT_ATTENDANCE_POLICY.halfDayMinutes;
   const fullDay = Number.isFinite(Number(c.fullDayMinutes)) ? Math.max(halfDay, Number(c.fullDayMinutes)) : DEFAULT_ATTENDANCE_POLICY.fullDayMinutes;
+  const standardWorking = Number.isFinite(Number(c.standardWorkingMinutes))
+    ? Math.max(fullDay, Number(c.standardWorkingMinutes))
+    : Math.max(fullDay, DEFAULT_ATTENDANCE_POLICY.standardWorkingMinutes);
   const minGap = Number.isFinite(Number(c.minCheckoutGapMinutes)) ? Math.max(0, Number(c.minCheckoutGapMinutes)) : DEFAULT_ATTENDANCE_POLICY.minCheckoutGapMinutes;
   const debounce = Number.isFinite(Number(c.debounceMinutes)) ? Math.max(0, Number(c.debounceMinutes)) : DEFAULT_ATTENDANCE_POLICY.debounceMinutes;
   const syncSec = Number.isFinite(Number(c.syncIntervalSeconds)) ? Math.max(60, Number(c.syncIntervalSeconds)) : DEFAULT_ATTENDANCE_POLICY.syncIntervalSeconds;
@@ -34,6 +38,7 @@ function normalizePolicy(rawCfg) {
   const dashSec = Number.isFinite(Number(c.dashboardRefreshSeconds)) ? Math.max(5, Number(c.dashboardRefreshSeconds)) : DEFAULT_ATTENDANCE_POLICY.dashboardRefreshSeconds;
 
   return {
+    standardWorkingMinutes: standardWorking,
     fullDayMinutes: fullDay,
     halfDayMinutes: halfDay,
     minCheckoutGapMinutes: minGap,
@@ -42,7 +47,60 @@ function normalizePolicy(rawCfg) {
     heartbeatIntervalSeconds: hbSec,
     dashboardRefreshSeconds: dashSec,
     timezone: String(c.timezone || DEFAULT_ATTENDANCE_POLICY.timezone),
+    policyVersion: Number.isFinite(Number(c.policyVersion || c.version)) ? Number(c.policyVersion || c.version) : 1,
+    policyEffectiveFromDateIst: String(c.policyEffectiveFromDateIst || c.effectiveFromDateIst || ''),
   };
+}
+
+/**
+ * Resolves the effective FILO attendance policy for a specific original IST attendance date (YYYY-MM-DD).
+ * Guarantees delayed punches are scored against the policy in effect on the attendance date itself,
+ * and future policy edits never retroactively alter historical attendance records.
+ */
+function resolvePolicyForAttendanceDate(rawCfg, dateStr) {
+  const base = normalizePolicy(rawCfg);
+  const cleanDate = /^\d{4}-\d{2}-\d{2}$/.test(String(dateStr || '')) ? String(dateStr) : '';
+  const history = Array.isArray(rawCfg?.policyHistory) ? rawCfg.policyHistory : [];
+
+  if (cleanDate && history.length > 0) {
+    const valid = history
+      .filter((h) => h && /^\d{4}-\d{2}-\d{2}$/.test(String(h.effectiveFromDateIst || '')))
+      .sort((a, b) => {
+        const dc = String(a.effectiveFromDateIst).localeCompare(String(b.effectiveFromDateIst));
+        if (dc !== 0) return dc;
+        return Number(a.version || 0) - Number(b.version || 0);
+      });
+
+    let matched = null;
+    for (const h of valid) {
+      if (String(h.effectiveFromDateIst) <= cleanDate) {
+        matched = h;
+      }
+    }
+    if (matched) {
+      const resolved = normalizePolicy({ ...rawCfg, ...matched, policyVersion: matched.version, policyEffectiveFromDateIst: matched.effectiveFromDateIst });
+      return resolved;
+    }
+    // Date precedes earliest policyHistory entry → preserve legacy 480-minute baseline
+    return {
+      ...base,
+      standardWorkingMinutes: 480,
+      fullDayMinutes: 480,
+      policyVersion: 1,
+      policyEffectiveFromDateIst: '',
+    };
+  }
+
+  if (cleanDate && base.policyEffectiveFromDateIst && cleanDate < base.policyEffectiveFromDateIst) {
+    return {
+      ...base,
+      standardWorkingMinutes: 480,
+      fullDayMinutes: 480,
+      policyVersion: 1,
+    };
+  }
+
+  return base;
 }
 
 /**
@@ -259,6 +317,9 @@ function calculateDailyFiloFromPunches(dayPunches, policyInput, context = {}) {
     affectsFinalizedPayroll: finalizedSalarySlip,
     derivedStatus,
     hasHrManualOverride: hasOverride,
+    appliedPolicyVersion: policy.policyVersion || 1,
+    appliedFullDayMinutes: policy.fullDayMinutes,
+    appliedStandardWorkingMinutes: policy.standardWorkingMinutes,
   };
 }
 
@@ -301,11 +362,19 @@ function getQuarantineReasonForPunch(deviceUser, punchTimeUtc) {
   return null;
 }
 
-async function processShadowMode({ deviceSerial, biometricUserIds }) {
+async function processShadowMode({ deviceSerial, biometricUserIds, effectiveFromDateIst = '' }) {
   const uniqueIds = Array.from(new Set((biometricUserIds || []).map((n) => Number(n)).filter(Number.isFinite)));
   if (uniqueIds.length === 0) {
     return { mappedPunchesUpdated: 0, unmappedPunchesCount: 0, quarantinedPunchesCount: 0, shadowDaysUpdated: 0 };
   }
+
+  const cleanEffective = /^\d{4}-\d{2}-\d{2}$/.test(String(effectiveFromDateIst || '')) ? String(effectiveFromDateIst) : '';
+  const punchQuery = {
+    deviceSerial,
+    biometricUserId: { $in: uniqueIds },
+    processingStatus: { $in: ['UNMAPPED', 'SHADOW_READY', 'APPLIED', 'QUARANTINED_OWNERSHIP'] },
+    ...(cleanEffective ? { punchDateIst: { $gte: cleanEffective } } : {}),
+  };
 
   const [rawCfg, deviceUsers, mappings, candidatePunches] = await Promise.all([
     BiometricConfigSettings.findOne({ key: 'global' }).lean(),
@@ -319,11 +388,7 @@ async function processShadowMode({ deviceSerial, biometricUserIds }) {
       biometricUserId: { $in: uniqueIds },
       isArchived: false,
     }).sort({ effectiveFrom: -1 }),
-    RawBiometricPunch.find({
-      deviceSerial,
-      biometricUserId: { $in: uniqueIds },
-      processingStatus: { $in: ['UNMAPPED', 'SHADOW_READY', 'APPLIED', 'QUARANTINED_OWNERSHIP'] },
-    }).sort({ punchTimeUtc: 1 }),
+    RawBiometricPunch.find(punchQuery).sort({ punchTimeUtc: 1 }),
   ]);
 
   const policy = normalizePolicy(rawCfg);
@@ -567,7 +632,8 @@ async function processShadowMode({ deviceSerial, biometricUserIds }) {
     const generatedPayrollSlip = anySlipSet.has(`${empStr}|${ym}`) || anySlipSet.has(`${empStr}|${ymLabel}`);
     const finalizedSalarySlip = paidSlipSet.has(`${empStr}|${ym}`) || paidSlipSet.has(`${empStr}|${ymLabel}`);
 
-    const filo = calculateDailyFiloFromPunches(dayPunches, policy, {
+    const dayPolicy = resolvePolicyForAttendanceDate(rawCfg, dayInfo.date);
+    const filo = calculateDailyFiloFromPunches(dayPunches, dayPolicy, {
       dateStr: dayInfo.date,
       todayIst,
       existingAtt,
@@ -617,6 +683,9 @@ async function processShadowMode({ deviceSerial, biometricUserIds }) {
           hasHrManualOverride: filo.hasHrManualOverride,
           wouldConflictWithManualOverride: filo.hasHrManualOverride,
           rawPunchIds: dayPunches.map((x) => x._id),
+          appliedPolicyVersion: filo.appliedPolicyVersion,
+          appliedFullDayMinutes: filo.appliedFullDayMinutes,
+          appliedStandardWorkingMinutes: filo.appliedStandardWorkingMinutes,
           computedAt: new Date(),
         },
       },
@@ -708,7 +777,7 @@ async function processShadowMode({ deviceSerial, biometricUserIds }) {
             }
           );
         } else {
-          const liveFilo = calculateDailyFiloFromPunches(livePunches, policy, {
+          const liveFilo = calculateDailyFiloFromPunches(livePunches, dayPolicy, {
             dateStr: dayInfo.date,
             todayIst,
             existingAtt,
@@ -738,6 +807,9 @@ async function processShadowMode({ deviceSerial, biometricUserIds }) {
               durationLabel: liveFilo.durationLabel,
               classification: liveFilo.classification,
               classificationLabel: liveFilo.classificationLabel,
+              appliedPolicyVersion: liveFilo.appliedPolicyVersion,
+              appliedFullDayMinutes: liveFilo.appliedFullDayMinutes,
+              appliedStandardWorkingMinutes: liveFilo.appliedStandardWorkingMinutes,
               requiresHrReview: liveFilo.requiresHrReview,
               overnightException: liveFilo.overnightException,
               reviewReasons: liveFilo.reviewReasons,
@@ -828,9 +900,9 @@ async function processShadowMode({ deviceSerial, biometricUserIds }) {
 }
 
 /**
- * Recalculates shadow daily records for all mapped biometric IDs on a device (e.g. after policy change).
+ * Recalculates shadow/live attendance strictly from effectiveFromDateIst onward (defaults to today IST when called from policy changes).
  */
-async function recalculateShadowAttendanceForDevice({ deviceSerial }) {
+async function recalculateShadowAttendanceForDevice({ deviceSerial, effectiveFromDateIst = '' }) {
   const distinctIds = await BiometricEmployeeMapping.distinct('biometricUserId', {
     deviceSerial,
     isArchived: false,
@@ -838,7 +910,7 @@ async function recalculateShadowAttendanceForDevice({ deviceSerial }) {
   if (!distinctIds || distinctIds.length === 0) {
     return { mappedPunchesUpdated: 0, unmappedPunchesCount: 0, shadowDaysUpdated: 0 };
   }
-  return processShadowMode({ deviceSerial, biometricUserIds: distinctIds });
+  return processShadowMode({ deviceSerial, biometricUserIds: distinctIds, effectiveFromDateIst });
 }
 
 /**
@@ -918,7 +990,8 @@ async function buildHistoricalImportPreview({ deviceSerial, startDate, endDate }
 
   for (const [k, b] of dayBuckets.entries()) {
     const existing = existingByEmpDate.get(k);
-    const filo = calculateDailyFiloFromPunches(b.punches, policy, {
+    const dayPolicy = resolvePolicyForAttendanceDate(rawCfg, b.date);
+    const filo = calculateDailyFiloFromPunches(b.punches, dayPolicy, {
       dateStr: b.date,
       todayIst,
       existingAtt: existing,
@@ -981,6 +1054,7 @@ async function buildHistoricalImportPreview({ deviceSerial, startDate, endDate }
 module.exports = {
   DEFAULT_ATTENDANCE_POLICY,
   normalizePolicy,
+  resolvePolicyForAttendanceDate,
   toIstParts,
   findMappingForPunch,
   getQuarantineReasonForPunch,
